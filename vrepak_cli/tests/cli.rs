@@ -403,6 +403,83 @@ fn failed_pack_keeps_original_and_invalid_manifest_is_an_error() {
 }
 
 #[test]
+fn wuwa_manifest_restores_archive_layout() {
+    use aes::cipher::KeyInit;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let src = root.join("src");
+    std::fs::create_dir(&src).unwrap();
+    std::fs::write(src.join("one"), vec![17; 1134]).unwrap();
+    std::fs::write(src.join("two"), vec![42; 65537]).unwrap();
+    let key = "42".repeat(32);
+    let cmd = || {
+        let mut c = cargo_bin_cmd!("vrepak");
+        c.current_dir(root).args(["-a", &key]);
+        c
+    };
+    let mount = "../../../Demo/Content/";
+    cmd()
+        .args([
+            "--engine",
+            "wuthering-waves",
+            "pack",
+            "src",
+            "original.pak",
+            "-m",
+            mount,
+            "--compression",
+            "Zlib",
+            "--path-hash-seed",
+            "987654321",
+        ])
+        .assert()
+        .success();
+    let original = std::fs::read(root.join("original.pak")).unwrap();
+    for (prefix, folder) in [("../../../", "nested"), (mount, "flat")] {
+        cmd()
+            .args([
+                "--engine",
+                "wuthering-waves",
+                "unpack",
+                "original.pak",
+                "-s",
+                prefix,
+                "-o",
+                folder,
+            ])
+            .assert()
+            .success();
+        cmd()
+            .args(["pack", folder, "roundtrip.pak"])
+            .assert()
+            .success();
+        assert_eq!(std::fs::read(root.join("roundtrip.pak")).unwrap(), original);
+    }
+
+    cmd()
+        .args([
+            "pack",
+            "nested",
+            "override.pak",
+            "-m",
+            "../../../",
+            "--path-hash-seed",
+            "0",
+        ])
+        .assert()
+        .success();
+    let mut file = std::fs::File::open(root.join("override.pak")).unwrap();
+    let pak = vrepak::PakBuilder::new()
+        .engine(vrepak::Engine::WutheringWaves)
+        .key(aes::Aes256::new_from_slice(&[0x42; 32]).unwrap())
+        .reader(&mut file)
+        .unwrap();
+    assert_eq!(pak.mount_point(), "../../../");
+    assert_eq!(pak.path_hash_seed(), Some(0));
+    assert!(pak.entry_info("Demo/Content/one").is_some());
+}
+
+#[test]
 fn wuwa_defaults_and_force() {
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("src");

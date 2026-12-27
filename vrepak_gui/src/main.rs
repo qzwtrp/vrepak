@@ -389,7 +389,7 @@ impl GuiApp {
             pak_output: String::new(),
             pack_input: String::new(),
             pack_output: String::new(),
-            pack_mount: "../../../".to_string(),
+            pack_mount: String::new(),
             pack_version: None,
             store_keys: false,
             overwrite: false,
@@ -797,7 +797,13 @@ impl GuiApp {
             r"C:\mods\mymod.pak",
             None,
         );
-        Self::field_row(ui, "Mount point", &mut self.pack_mount, "../../../", None);
+        Self::field_row(
+            ui,
+            "Mount point",
+            &mut self.pack_mount,
+            "Auto (manifest or ../../../)",
+            None,
+        );
         ui.horizontal(|ui| {
             ui.label("Version");
             egui::ComboBox::from_id_salt("pack_version")
@@ -937,7 +943,7 @@ impl GuiApp {
             match vrepak_app::pack(
                 std::path::Path::new(&input),
                 std::path::Path::new(&output),
-                &mount,
+                (!mount.is_empty()).then_some(mount.as_str()),
                 vrepak_app::PackOptions {
                     engine,
                     version,

@@ -167,12 +167,17 @@ layout. This profile defaults to V12. A V11 request also produces a V12
 footer. Older versions cannot preserve the CustomData byte and are rejected
 by the CLI and GUI. Stock defaults to V8B.
 
+The WuWa writer uses 64 KiB blocks and Oodle Kraken at Optimal4 when
+Oodle is selected. This can take longer than the stock Mermaid preset.
+Matching the original bytes also depends on the compressor version,
+file order and settings used when the game archive was built.
+
 ### unpack manifest (`vrepak-manifest.json`)
 
 Unpacking records the selected files with their paths relative to the
 output directory, compression, encryption flag and WuWa CustomData.
-The manifest also records the engine, original version, mount point, GUID
-and index encryption state.
+The manifest also records the engine, original version, mount point,
+directory prefix, path hash seed, GUID and index encryption state.
 
 **Keys are omitted by default.** Supply the key or endpoint again when
 repacking encrypted files. For offline reuse, `unpack --store-keys` or
@@ -194,7 +199,12 @@ packing or keep the archives separate.
   over the manifest. Fresh WuWa entries default to CustomData 2.
 - `--encrypt-index=true` or `--encrypt-index=false` overrides the saved
   index flag. Fresh archives with a key default to an encrypted index.
-- Choose the desired mount point, version and hash seed when packing.
+- Packing reuses the original version for the same engine and restores
+  the path hash seed. Override either with `--version` or `--path-hash-seed`.
+- Leave the mount point on Auto to restore the original mount. The packer
+  removes the matching directory prefix from entry names. Older manifests,
+  mixed mounts and files outside that prefix fall back to `../../../`.
+  An explicit `--mount-point` uses paths relative to the input directory.
   The root manifest is never included in the archive.
 
 ## gui

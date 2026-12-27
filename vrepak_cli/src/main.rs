@@ -84,9 +84,9 @@ struct ActionPack {
     #[arg(index = 2)]
     output: Option<String>,
 
-    /// Mount point
-    #[arg(short, long, default_value = "../../../")]
-    mount_point: String,
+    /// Override the unpacked mount and use paths relative to the input directory
+    #[arg(short, long)]
+    mount_point: Option<String>,
 
     /// Version
     #[arg(
@@ -102,9 +102,9 @@ struct ActionPack {
     )]
     compression: Option<vrepak::Compression>,
 
-    /// Path hash seed for >= V10
-    #[arg(short, long, default_value = "0")]
-    path_hash_seed: u64,
+    /// Path hash seed for V10+ (defaults to the manifest value or zero)
+    #[arg(short, long)]
+    path_hash_seed: Option<u64>,
 
     /// Encryption GUID recorded in the footer (32 hex chars).
     /// When absent on pack, the unpack manifest decides, otherwise zeros.
@@ -757,7 +757,7 @@ fn pack(
     let count = vrepak_app::pack(
         input,
         &output,
-        &args.mount_point,
+        args.mount_point.as_deref(),
         vrepak_app::PackOptions {
             engine,
             version: args.version,

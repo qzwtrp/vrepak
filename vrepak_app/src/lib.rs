@@ -84,7 +84,7 @@ pub struct PackOptions {
     pub guid: Option<u128>,
     pub custom: Option<u8>,
     pub encrypt_index: Option<bool>,
-    pub seed: u64,
+    pub seed: Option<u64>,
 }
 
 fn parse_key(s: &str) -> Result<Key> {
@@ -94,7 +94,7 @@ fn parse_key(s: &str) -> Result<Key> {
 pub fn pack(
     input: &Path,
     output: &Path,
-    mount: &str,
+    mount: Option<&str>,
     opts: PackOptions,
     progress: impl Fn(&str) + Sync,
 ) -> Result<usize> {
@@ -126,11 +126,28 @@ pub fn pack(
             .transpose()?
             .unwrap_or_default(),
     };
-    let version = opts.version.unwrap_or(if engine == Engine::WutheringWaves {
-        Version::V11
-    } else {
-        Version::V8B
-    });
+    let version = match opts.version {
+        Some(v) => v,
+        None => match m.filter(|m| m.engine == engine.to_string()) {
+            Some(m) => m.pak_version.parse::<Version>()?,
+            None if engine == Engine::WutheringWaves => Version::V12,
+            None => Version::V8B,
+        },
+    };
+    let seed = opts.seed.or_else(|| m.and_then(|m| m.path_hash_seed));
+    // Restore the original mount only when every input still fits under
+    // it. Read files and look up metadata using their on-disk names.
+    let (mount, subdir) = match (mount, m) {
+        (Some(mount), _) => (mount, ""),
+        (None, Some(m))
+            if let Some(prefix) = m.mount_subdir.as_deref()
+                && (prefix.is_empty() || prefix.ends_with('/'))
+                && paths.iter().all(|p| p.starts_with(prefix)) =>
+        {
+            (m.mount_point.as_str(), prefix)
+        }
+        _ => ("../../../", ""),
+    };
     if engine == Engine::WutheringWaves && version < Version::V11 {
         return Err(invalid("Wuthering Waves requires V11 or V12"));
     }
@@ -247,7 +264,7 @@ pub fn pack(
         BufWriter::new(tmp.as_file_mut()),
         version,
         mount.to_owned(),
-        Some(opts.seed),
+        seed,
     );
     // Bound the number of pending buffers and preserve sorted output order.
     for batch in settings.chunks(rayon::current_num_threads()) {
@@ -261,7 +278,10 @@ pub fn pack(
             })
             .collect::<Result<Vec<_>>>()?;
         for (path, entry, key, custom) in entries {
-            pak.write_entry_with_key(path.clone(), entry, key, custom)?;
+            let name = path
+                .strip_prefix(subdir)
+                .ok_or_else(|| invalid("invalid mount prefix"))?;
+            pak.write_entry_with_key(name.to_owned(), entry, key, custom)?;
             progress(path);
         }
     }
@@ -475,7 +495,7 @@ mod tests {
         pack(
             &src,
             &output,
-            "../../../",
+            None,
             PackOptions {
                 endpoint: Some(keys),
                 guid: Some(42),
@@ -524,7 +544,7 @@ mod tests {
     fn no_output_inside_source() {
         let d = tempfile::tempdir().unwrap();
         let path = d.path().join("out.pak");
-        assert!(pack(d.path(), &path, "../../../", PackOptions::default(), |_| {}).is_err());
+        assert!(pack(d.path(), &path, None, PackOptions::default(), |_| {}).is_err());
         assert!(!path.exists());
     }
 

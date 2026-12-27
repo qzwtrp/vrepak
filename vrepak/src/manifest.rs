@@ -1,9 +1,7 @@
 //! Unpack manifest sidecar (`vrepak-manifest.json`).
 //!
-//! Written next to unpacked files, records exactly how each file was stored:
-//! AES key (hex), compression method, encryption flag and WuWa `CustomData`.
-//! `pack` reads it back so a repack restores the original parameters unless
-//! explicitly overridden by flags. Keep the file safe: it contains keys.
+//! Records the archive layout and per-file settings for repacking.
+//! Keys are optional. Treat manifests exported with keys as secrets.
 
 use serde::{Deserialize, Serialize};
 
@@ -36,6 +34,12 @@ pub struct PakManifest {
     /// pak version name (`V11`, …)
     pub pak_version: String,
     pub mount_point: String,
+    /// Directory prefix added to entry names during extraction, including
+    /// the trailing slash. Empty for a fully stripped mount, absent if unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mount_subdir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_hash_seed: Option<u64>,
     /// footer encryption guid as 32 hex chars, if any
     pub encryption_guid: Option<String>,
     /// whether the index itself was encrypted (missing in old manifests)
@@ -62,6 +66,8 @@ impl PakManifest {
             engine: engine.to_string(),
             pak_version: pak_version.to_string(),
             mount_point: mount_point.to_string(),
+            mount_subdir: None,
+            path_hash_seed: None,
             encryption_guid: encryption_guid.map(|g| format!("{g:032X}")),
             index_encrypted,
             index_key: index_key.filter(|_| index_encrypted),
@@ -136,7 +142,16 @@ impl PakManifest {
             index_encrypted,
             index_key_hex,
         );
+        manifest.path_hash_seed = reader.path_hash_seed();
         for (path, relative) in selected {
+            let prefix = relative
+                .strip_suffix(&path)
+                .filter(|s| s.is_empty() || s.ends_with('/'));
+            if manifest.files.is_empty() {
+                manifest.mount_subdir = prefix.map(str::to_owned);
+            } else if manifest.mount_subdir.as_deref() != prefix {
+                manifest.mount_subdir = None;
+            }
             let info = reader.entry_info(&path);
             let (key, key_source) = key_hex_for(&path).unzip();
             let key_source = key_source.flatten();
@@ -167,7 +182,11 @@ impl PakManifest {
         self.files = files.into_values().collect();
         self.engine = other.engine;
         self.pak_version = other.pak_version;
+        if self.mount_point != other.mount_point || self.mount_subdir != other.mount_subdir {
+            self.mount_subdir = None;
+        }
         self.mount_point = other.mount_point;
+        self.path_hash_seed = other.path_hash_seed;
         self.encryption_guid = other.encryption_guid;
         self.index_encrypted = other.index_encrypted;
         self.index_key = other.index_key;
@@ -245,5 +264,7 @@ mod test {
         .unwrap();
         assert!(!old.index_encrypted);
         assert_eq!(old.index_key, None);
+        assert_eq!(old.mount_subdir, None);
+        assert_eq!(old.path_hash_seed, None);
     }
 }
