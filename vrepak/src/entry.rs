@@ -77,7 +77,7 @@ pub(crate) struct WriteCrypt<'a> {
 
 /// Pad buffer length up to 16 bytes (AES block size) with zeros.
 pub(crate) fn pad16(buf: &mut Vec<u8>) {
-    while buf.len() % 16 != 0 {
+    while !buf.len().is_multiple_of(16) {
         buf.push(0);
     }
 }
