@@ -192,7 +192,7 @@ impl Entry {
         let timestamp = (ver == VersionMajor::Initial).then_try(|| reader.read_u64::<LE>())?;
         let hash = Some(Hash(reader.read_guid()?));
         let blocks = (ver >= VersionMajor::CompressionEncryption && compression.is_some())
-            .then_try(|| reader.read_array(Block::read))?;
+            .then_try(|| ReadExt::read_array(reader, Block::read))?;
         let flags = (ver >= VersionMajor::CompressionEncryption)
             .then_try(|| reader.read_u8())?
             .unwrap_or(0);
@@ -306,7 +306,7 @@ impl Entry {
         let blocks = if compression_block_count == 1 && !encrypted {
             Some(vec![Block {
                 start: offset_base,
-                end: offset_base + compressed,
+                end: offset_base.checked_add(compressed).ok_or_else(|| Error::Other("block offset overflow".into()))?,
             }])
         } else if compression_block_count > 0 {
             let mut index = offset_base;
@@ -434,17 +434,28 @@ impl Entry {
         compression: &[Option<Compression>],
         #[allow(unused)] key: &super::Key,
         buf: &mut W,
-        engine: super::Engine,
+        #[allow(unused)] engine: super::Engine,
+        index_offset: u64,
     ) -> Result<(), super::Error> {
+        let invalid = || Error::Other(format!("invalid data bounds at {}", self.offset));
+        let method = self.compression_slot.map(|slot| {
+            compression.get(slot as usize).copied().flatten()
+                .ok_or_else(|| Error::Other(format!("unsupported compression slot {}",slot)))
+        }).transpose()?;
+        if self.offset >= index_offset {return Err(invalid())}
         reader.seek(io::SeekFrom::Start(self.offset))?;
-        Entry::read(reader, version)?;
-        #[cfg(any(feature = "compression", feature = "oodle"))]
+        let header = Entry::read(reader, version)?;
         let data_offset = reader.stream_position()?;
+        let stored = if self.is_encrypted() {
+            self.compressed.checked_add(15).ok_or_else(invalid)? & !15
+        } else {self.compressed};
+        if data_offset.checked_add(stored).is_none_or(|end| end > index_offset) {
+            return Err(invalid());
+        }
         #[allow(unused_mut)]
-        let mut data = reader.read_len(match self.is_encrypted() {
-            true => align(self.compressed),
-            false => self.compressed,
-        } as usize)?;
+        let mut data = reader.read_len(stored.try_into().map_err(|_|invalid())?)?;
+        let hash = header.hash.ok_or_else(invalid)?;
+        let valid = crate::pak::hash(&data[..self.compressed as usize]).0 == hash.0;
         if self.is_encrypted() {
             #[cfg(not(feature = "encryption"))]
             return Err(super::Error::Encryption);
@@ -471,80 +482,59 @@ impl Entry {
             }
         }
 
-        #[cfg(feature = "compression")]
-        let ranges = {
-            let offset = |index: u64| -> usize {
-                (match version.version_major() >= VersionMajor::RelativeChunkOffsets {
-                    true => index - (data_offset - self.offset),
-                    false => index - data_offset,
-                }) as usize
-            };
-
-            match &self.blocks {
-                Some(blocks) => blocks
-                    .iter()
-                    .map(|block| offset(block.start)..offset(block.end))
-                    .collect::<Vec<_>>(),
-                #[allow(clippy::single_range_in_vec_init)]
-                None => vec![0..data.len()],
-            }
-        };
-
-        #[cfg(feature = "compression")]
-        macro_rules! decompress {
-            ($decompressor: ty) => {
-                for range in ranges {
-                    io::copy(&mut <$decompressor>::new(&data[range]), buf)?;
-                }
-            };
+        // Older vrepak wrote file digests before encryption.
+        if !valid && (!self.is_encrypted() || crate::pak::hash(&data).0 != hash.0) {
+            return Err(Error::Other(format!("file checksum mismatch at {}", self.offset)));
         }
-
-        match self.compression_slot.and_then(|c| compression[c as usize]) {
-            None => buf.write_all(&data)?,
+        match method {
+            None => {
+                if self.uncompressed != data.len() as u64 {return Err(invalid())}
+                buf.write_all(&data)?;
+            }
             #[cfg(not(feature = "compression"))]
-            _ => return Err(super::Error::Compression),
+            Some(_) => return Err(Error::Compression),
             #[cfg(feature = "compression")]
             Some(comp) => {
-                let chunk_size = if ranges.len() == 1 {
-                    self.uncompressed as usize
-                } else {
-                    self.compression_block_size as usize
-                };
-
-                match comp {
-                    Compression::Zlib => decompress!(flate2::read::ZlibDecoder<&[u8]>),
-                    Compression::Gzip => decompress!(flate2::read::GzDecoder<&[u8]>),
-                    Compression::Zstd => {
-                        for range in ranges {
-                            io::copy(&mut zstd::stream::read::Decoder::new(&data[range])?, buf)?;
+                let base = if version.version_major() >= VersionMajor::RelativeChunkOffsets {
+                    data_offset - self.offset
+                } else {data_offset};
+                let whole = [Block {start: base, end: base.checked_add(data.len() as u64).ok_or_else(invalid)?}];
+                let blocks = self.blocks.as_deref().unwrap_or(&whole);
+                let step = if blocks.len()==1 {self.uncompressed} else {self.compression_block_size as u64};
+                if step == 0 || self.uncompressed.div_ceil(step) != blocks.len() as u64 {return Err(invalid())}
+                let mut remaining = self.uncompressed;
+                for block in blocks {
+                    let offset = |p: u64| p.checked_sub(base).and_then(|n| usize::try_from(n).ok()).ok_or_else(invalid);
+                    let input = data.get(offset(block.start)?..offset(block.end)?).ok_or_else(invalid)?;
+                    let count = step.min(remaining);
+                    let failed = || Error::DecompressionFailed(comp);
+                    let mut stream = |decoder: &mut dyn io::Read| -> Result<(), Error> {
+                        use std::io::Read;
+                        let copied = io::copy(&mut decoder.take(count), buf)?;
+                        if copied != count || decoder.read(&mut [0])? != 0 {return Err(failed())}
+                        Ok(())
+                    };
+                    match comp {
+                        Compression::Zlib => stream(&mut flate2::read::ZlibDecoder::new(input))?,
+                        Compression::Gzip => stream(&mut flate2::read::GzDecoder::new(input))?,
+                        Compression::Zstd => stream(&mut zstd::stream::read::Decoder::new(input)?)?,
+                        #[cfg(not(feature="oodle"))]
+                        Compression::Oodle => return Err(Error::Oodle),
+                        _ => {
+                            // Native decoders need a contiguous output slice. Bound scratch space per block.
+                            if count > 64 * 1024 * 1024 {return Err(Error::Other("compression block exceeds 64 MiB".into()))}
+                            let mut decoded = vec![0;count as usize];
+                            let written = match comp {
+                                Compression::LZ4 => lz4_flex::block::decompress_into(input, &mut decoded).map_err(|_|failed())?,
+                                #[cfg(feature="oodle")]
+                                Compression::Oodle => oodle_loader::oodle()?.decompress(input,&mut decoded).try_into().map_err(|_|failed())?,
+                                _ => return Err(failed()),
+                            };
+                            if written != decoded.len() {return Err(failed())}
+                            buf.write_all(&decoded)?;
                         }
                     }
-                    Compression::LZ4 => {
-                        let mut decompressed = vec![0; self.uncompressed as usize];
-                        for (decomp_chunk, comp_range) in
-                            decompressed.chunks_mut(chunk_size).zip(ranges)
-                        {
-                            lz4_flex::block::decompress_into(&data[comp_range], decomp_chunk)
-                                .map_err(|_| Error::DecompressionFailed(Compression::LZ4))?;
-                        }
-                        buf.write_all(&decompressed)?;
-                    }
-                    #[cfg(feature = "oodle")]
-                    Compression::Oodle => {
-                        let mut decompressed = vec![0; self.uncompressed as usize];
-                        for (decomp_chunk, comp_range) in
-                            decompressed.chunks_mut(chunk_size).zip(ranges)
-                        {
-                            let out =
-                                oodle_loader::oodle()?.decompress(&data[comp_range], decomp_chunk);
-                            if out == 0 {
-                                return Err(Error::DecompressionFailed(Compression::Oodle));
-                            }
-                        }
-                        buf.write_all(&decompressed)?;
-                    }
-                    #[cfg(not(feature = "oodle"))]
-                    Compression::Oodle => return Err(super::Error::Oodle),
+                    remaining -= count;
                 }
             }
         }

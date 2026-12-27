@@ -307,6 +307,7 @@ impl PakReader {
                 &self.key,
                 writer,
                 self.engine,
+                self.pak.index_offset.unwrap_or(u64::MAX),
             ),
             None => Err(super::Error::MissingEntry(path.to_owned())),
         }
@@ -583,21 +584,30 @@ impl Pak {
         engine: super::Engine,
     ) -> Result<Self, super::Error> {
         // read footer to get index, encryption & compression info
-        reader.seek(io::SeekFrom::End(-version.size()))?;
+        let footer_start = reader.seek(io::SeekFrom::End(-version.size()))?;
         let footer = super::footer::Footer::read(reader, version)?;
-        // read index to get all the entry info
-        reader.seek(io::SeekFrom::Start(footer.index_offset))?;
-        #[allow(unused_mut)]
-        let mut index = reader.read_len(footer.index_size as usize)?;
-
-        // decrypt index if needed
-        if footer.encrypted {
-            #[cfg(not(feature = "encryption"))]
-            return Err(super::Error::Encryption);
-            #[cfg(feature = "encryption")]
-            decrypt(key, &mut index)?;
-        }
-
+        let mut read_index = |start: u64, size: u64, expected: Hash| -> Result<Vec<u8>, Error> {
+            if start.checked_add(size).is_none_or(|end| end > footer_start) {
+                return Err(Error::Other("index outside archive".into()));
+            }
+            reader.seek(io::SeekFrom::Start(start))?;
+            #[allow(unused_mut)]
+            let mut data = reader.read_len(size.try_into().map_err(|_|Error::Other("index too large".into()))?)?;
+            // Older vrepak releases hashed the stored index instead of the padded plaintext.
+            let legacy = footer.encrypted && hash(&data).0 == expected.0;
+            if footer.encrypted {
+                if !data.len().is_multiple_of(16) {return Err(Error::Other("unaligned encrypted index".into()))}
+                #[cfg(not(feature = "encryption"))]
+                return Err(Error::Encryption);
+                #[cfg(feature = "encryption")]
+                decrypt(key, &mut data)?;
+            }
+            if !legacy && hash(&data).0 != expected.0 {
+                return Err(Error::Other("index checksum mismatch".into()));
+            }
+            Ok(data)
+        };
+        let index = read_index(footer.index_offset, footer.index_size, footer.hash)?;
         let mut index = io::Cursor::new(index);
         let mount_point = index.read_string()?;
         let len = index.read_u32::<LE>()? as usize;
@@ -605,56 +615,12 @@ impl Pak {
         let index = if version.version_major() >= VersionMajor::PathHashIndex {
             let path_hash_seed = index.read_u64::<LE>()?;
 
-            // Left in for potential desire to verify path index hashes.
-            let _path_hash_index = if index.read_u32::<LE>()? != 0 {
-                let path_hash_index_offset = index.read_u64::<LE>()?;
-                let path_hash_index_size = index.read_u64::<LE>()?;
-                let _path_hash_index_hash = index.read_len(20)?;
-
-                reader.seek(io::SeekFrom::Start(path_hash_index_offset))?;
-                let mut path_hash_index_buf = reader.read_len(path_hash_index_size as usize)?;
-                // TODO verify hash
-
-                if footer.encrypted {
-                    #[cfg(not(feature = "encryption"))]
-                    return Err(super::Error::Encryption);
-                    #[cfg(feature = "encryption")]
-                    decrypt(key, &mut path_hash_index_buf)?;
-                }
-
-                let mut path_hash_index = vec![];
-                let mut phi_reader = io::Cursor::new(&mut path_hash_index_buf);
-                for _ in 0..phi_reader.read_u32::<LE>()? {
-                    let hash = phi_reader.read_u64::<LE>()?;
-                    let encoded_entry_offset = phi_reader.read_i32::<LE>()?;
-                    path_hash_index.push((hash, encoded_entry_offset));
-                }
-
-                Some(path_hash_index)
-            } else {
-                None
-            };
-
-            // Left in for potential desire to verify full directory index hashes.
+            // Validate both secondary indexes, but only retain the directory tree.
+            if index.read_u32::<LE>()? != 0 {
+                read_index(index.read_u64::<LE>()?, index.read_u64::<LE>()?, Hash(index.read_guid()?))?;
+            }
             let full_directory_index = if index.read_u32::<LE>()? != 0 {
-                let full_directory_index_offset = index.read_u64::<LE>()?;
-                let full_directory_index_size = index.read_u64::<LE>()?;
-                let _full_directory_index_hash = index.read_len(20)?;
-
-                reader.seek(io::SeekFrom::Start(full_directory_index_offset))?;
-                #[allow(unused_mut)]
-                let mut full_directory_index =
-                    reader.read_len(full_directory_index_size as usize)?;
-                // TODO verify hash
-
-                if footer.encrypted {
-                    #[cfg(not(feature = "encryption"))]
-                    return Err(super::Error::Encryption);
-                    #[cfg(feature = "encryption")]
-                    decrypt(key, &mut full_directory_index)?;
-                }
-                let mut fdi = io::Cursor::new(full_directory_index);
-
+                let mut fdi = io::Cursor::new(read_index(index.read_u64::<LE>()?, index.read_u64::<LE>()?, Hash(index.read_guid()?))?);
                 let dir_count = fdi.read_u32::<LE>()? as usize;
                 let mut directories = BTreeMap::new();
                 for _ in 0..dir_count {
@@ -675,7 +641,7 @@ impl Pak {
             let encoded_entries = index.read_len(size)?;
 
             let non_encoded_entry_count = index.read_u32::<LE>()? as usize;
-            let mut non_encoded_entries = Vec::with_capacity(non_encoded_entry_count);
+            let mut non_encoded_entries = Vec::new();
             for _ in 0..non_encoded_entry_count {
                 non_encoded_entries.push(Entry::read(&mut index, version)?);
             }
@@ -695,7 +661,7 @@ impl Pak {
                             Entry::read_encoded(&mut encoded_entries, version, engine)?
                         } else {
                             let index = (-*encoded_offset) as usize - 1;
-                            non_encoded_entries[index].clone()
+                            non_encoded_entries.get(index).ok_or_else(||Error::Other("invalid entry reference".into()))?.clone()
                         };
                         let path = format!(
                             "{}{}",
@@ -707,6 +673,9 @@ impl Pak {
                 }
             }
 
+            if full_directory_index.is_none() && len > 0 {
+                return Err(Error::Other("missing full directory index".into()));
+            }
             Index {
                 path_hash_seed: Some(path_hash_seed),
                 entries: entries_by_path,
@@ -881,7 +850,7 @@ impl Pak {
     }
 }
 
-fn hash(data: &[u8]) -> Hash {
+pub(crate) fn hash(data: &[u8]) -> Hash {
     use sha1::{Digest, Sha1};
     let mut hasher = Sha1::new();
     hasher.update(data);
@@ -952,7 +921,7 @@ fn generate_full_directory_index<W: Write>(
             fdi.entry(p).or_default();
         }
 
-        let (directory, filename) = split_path_child(path).expect("none root path");
+        let (directory, filename) = split_path_child(path).ok_or_else(|| Error::Other("empty entry path".into()))?;
 
         fdi.entry(directory).or_default().insert(filename, *offset);
     }
@@ -997,6 +966,24 @@ mod test {
         assert_eq!(split_path_child("a//"), Some(("a/", "")));
         assert_eq!(split_path_child("/"), None);
         assert_eq!(split_path_child(""), None);
+    }
+
+    #[test]
+    fn corrupted_data_and_indexes_are_rejected() {
+        let mut w = PakBuilder::new().writer(io::Cursor::new(vec![]),Version::V11,"../../../".into(),None);
+        w.write_file("a",false,b"test").unwrap();
+        let archive = w.write_index().unwrap();
+        let mut reader = archive.clone();
+        let pak = PakBuilder::new().reader(&mut reader).unwrap();
+        reader.get_mut()[53] ^= 1;
+        assert!(pak.get("a",&mut reader).is_err());
+        let start = pak.pak.index_offset.unwrap() as usize;
+        let footer = archive.get_ref().len() - Version::V11.size() as usize;
+        for i in [start, footer-1] {
+            let mut r = archive.clone();
+            r.get_mut()[i] ^= 1;
+            assert!(PakBuilder::new().reader(&mut r).is_err());
+        }
     }
 
     #[cfg(feature = "encryption")]

@@ -1,7 +1,7 @@
 use std::io::Write;
 
 use crate::{
-    entry::{pad16, Block, Entry, WriteCrypt},
+    entry::{Block, Entry, WriteCrypt},
     Compression, Error, Hash, Version, VersionMajor,
 };
 
@@ -121,9 +121,12 @@ impl<D: AsRef<[u8]>> PartialEntry<D> {
         })
     }
     pub(crate) fn write<W: Write + std::io::Seek>(
-        mut self, writer: &mut W, version: Version, slots: &mut Vec<Option<Compression>>,
+        #[allow(unused_mut)] mut self, writer: &mut W, version: Version, slots: &mut Vec<Option<Compression>>,
         crypt: Option<WriteCrypt>, custom_data: u8,
     ) -> Result<Entry> {
+        if crypt.is_some_and(|c| c.partial_limit.is_some()) && version < Version::V11 {
+            return Err(Error::Other("WuWa encrypted entries require V11 or V12".into()));
+        }
         let mut entry = self.build_entry(version, slots, writer.stream_position()?)?;
         entry.custom_data = custom_data;
         if version >= Version::V10 && entry.blocks.as_ref().is_some_and(|b| b.len() > u16::MAX as usize) {
@@ -134,6 +137,7 @@ impl<D: AsRef<[u8]>> PartialEntry<D> {
         }
         // The index keeps the logical block lengths. The next block starts
         // after padding, and the stored size includes all compressed padding.
+        #[allow(unused_mut)]
         let mut encrypted_slice: Option<Vec<u8>> = None;
         #[cfg(feature = "encryption")]
         if let Some(c) = crypt {
@@ -142,7 +146,7 @@ impl<D: AsRef<[u8]>> PartialEntry<D> {
             let crate::Key::Some(key) = c.key else { return Err(Error::Encrypted) };
             let mut remaining = c.partial_limit.unwrap_or(u64::MAX);
             let mut encode = |bytes: &mut Vec<u8>| {
-                pad16(bytes);
+                crate::entry::pad16(bytes);
                 let count = remaining.min(bytes.len() as u64) as usize;
                 for block in bytes[..count].chunks_exact_mut(16) {
                     key.encrypt_block(aes::Block::from_mut_slice(block));

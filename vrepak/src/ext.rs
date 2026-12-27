@@ -59,8 +59,8 @@ impl<R: std::io::Read> ReadExt for R {
         len: usize,
         mut func: impl FnMut(&mut Self) -> Result<T, super::Error>,
     ) -> Result<Vec<T>, super::Error> {
-        let mut buf = Vec::with_capacity(len);
-        for _ in 0..buf.capacity() {
+        let mut buf = Vec::new();
+        for _ in 0..len {
             buf.push(func(self)?);
         }
         Ok(buf)
@@ -69,20 +69,21 @@ impl<R: std::io::Read> ReadExt for R {
     fn read_string(&mut self) -> Result<String, super::Error> {
         let len = self.read_i32::<LE>()?;
         if len < 0 {
-            let chars = self.read_array_len((-len) as usize, |r| Ok(r.read_u16::<LE>()?))?;
+            let chars = self.read_array_len(len.unsigned_abs() as usize, |r| Ok(r.read_u16::<LE>()?))?;
             let length = chars.iter().position(|&c| c == 0).unwrap_or(chars.len());
-            Ok(String::from_utf16(&chars[..length]).unwrap())
+            Ok(String::from_utf16(&chars[..length])?)
         } else {
-            let mut chars = vec![0; len as usize];
-            self.read_exact(&mut chars)?;
+            let chars = self.read_len(len as usize)?;
             let length = chars.iter().position(|&c| c == 0).unwrap_or(chars.len());
             Ok(String::from_utf8_lossy(&chars[..length]).into_owned())
         }
     }
 
     fn read_len(&mut self, len: usize) -> Result<Vec<u8>, super::Error> {
-        let mut buf = vec![0; len];
-        self.read_exact(&mut buf)?;
+        use std::io::Read;
+        let mut buf = Vec::new();
+        self.take(len as u64).read_to_end(&mut buf)?;
+        if buf.len() != len {return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into())}
         Ok(buf)
     }
 }
