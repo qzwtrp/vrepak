@@ -357,6 +357,7 @@ struct GuiApp {
     pack_input: String,
     pack_output: String,
     pack_mount: String,
+    pack_source: String,
     pack_version: Option<vrepak::Version>,
     store_keys: bool,
     overwrite: bool,
@@ -390,6 +391,7 @@ impl GuiApp {
             pack_input: String::new(),
             pack_output: String::new(),
             pack_mount: String::new(),
+            pack_source: String::new(),
             pack_version: None,
             store_keys: false,
             overwrite: false,
@@ -797,6 +799,18 @@ impl GuiApp {
             r"C:\mods\mymod.pak",
             None,
         );
+        if Self::field_row(
+            ui,
+            "Reuse blocks",
+            &mut self.pack_source,
+            "Optional original WuWa pak",
+            Some("…"),
+        ) && let Some(path) = rfd::FileDialog::new()
+            .add_filter("Pak", &["pak"])
+            .pick_file()
+        {
+            self.pack_source = path.to_string_lossy().into_owned();
+        }
         Self::field_row(
             ui,
             "Mount point",
@@ -920,6 +934,8 @@ impl GuiApp {
                 }
             }
         };
+        let reuse_from =
+            (!self.pack_source.trim().is_empty()).then(|| PathBuf::from(self.pack_source.trim()));
         let mount = self.pack_mount.clone();
         let version = self.pack_version;
         let compression = self.pack_compression;
@@ -952,6 +968,7 @@ impl GuiApp {
                     endpoint,
                     guid,
                     custom: custom_data,
+                    reuse_from,
                     ..Default::default()
                 },
                 |_| {},

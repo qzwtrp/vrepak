@@ -85,6 +85,7 @@ pub struct PackOptions {
     pub custom: Option<u8>,
     pub encrypt_index: Option<bool>,
     pub seed: Option<u64>,
+    pub reuse_from: Option<PathBuf>,
 }
 
 fn parse_key(s: &str) -> Result<Key> {
@@ -264,6 +265,36 @@ pub fn pack(
     if (encrypted || data_key.is_some()) && guid != 0 {
         builder = builder.encryption_guid(guid)
     }
+    let source = if let Some(path) = &opts.reuse_from {
+        if engine != Engine::WutheringWaves {
+            return Err(invalid("block reuse requires the Wuthering Waves profile"));
+        }
+        let source = path.canonicalize()?;
+        if source.starts_with(&root) || (output.exists() && output.canonicalize()? == source) {
+            return Err(invalid(
+                "the source pak must be outside the input and distinct from the output",
+            ));
+        }
+        let mut file = BufReader::new(File::open(source)?);
+        let mut source_builder = PakBuilder::new().engine(engine);
+        let source_guid = PakReader::peek_encryption_guid(&mut file);
+        let source_key = opts
+            .explicit
+            .or_else(|| {
+                opts.endpoint
+                    .as_ref()
+                    .map(|keys| keys.key_for_guid(source_guid))
+            })
+            .or(data_key);
+        if let Some(key) = source_key {
+            source_builder =
+                source_builder.key(aes::Aes256::new_from_slice(&key).expect("32 bytes"));
+        }
+        let pak = source_builder.reader(&mut file)?;
+        Some((pak, std::sync::Mutex::new(file)))
+    } else {
+        None
+    };
     let mut tmp = NamedTempFile::new_in(&parent)?;
     let mut pak = builder.writer(
         BufWriter::new(tmp.as_file_mut()),
@@ -276,16 +307,27 @@ pub fn pack(
         let entries = batch
             .par_iter()
             .map(|(path, method, key, custom)| {
-                let entry = pak
-                    .entry_builder_for(*method)
-                    .build_entry(true, fs::read(root.join(path))?)?;
-                Ok((*path, entry, *key, *custom))
+                let name = path
+                    .strip_prefix(subdir)
+                    .ok_or_else(|| invalid("invalid mount prefix"))?;
+                let input = fs::read(root.join(path))?;
+                let reused = match (&source, method) {
+                    (Some((reader, file)), Some(method)) => {
+                        let mut file = file
+                            .lock()
+                            .map_err(|_| invalid("source reader unavailable"))?;
+                        reader.verified_compressed_entry(&mut *file, name, *method, &input)?
+                    }
+                    _ => None,
+                };
+                let entry = match reused {
+                    Some(entry) => entry,
+                    None => pak.entry_builder_for(*method).build_entry(true, input)?,
+                };
+                Ok((*path, name, entry, *key, *custom))
             })
             .collect::<Result<Vec<_>>>()?;
-        for (path, entry, key, custom) in entries {
-            let name = path
-                .strip_prefix(subdir)
-                .ok_or_else(|| invalid("invalid mount prefix"))?;
+        for (path, name, entry, key, custom) in entries {
             pak.align_to_source(source_offset(path))?;
             pak.write_entry_with_key(name.to_owned(), entry, key, custom)?;
             progress(path);

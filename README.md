@@ -172,6 +172,29 @@ Oodle is selected. This can take longer than the stock Mermaid preset.
 Matching the original bytes also depends on the compressor version,
 file order and settings used when the game archive was built.
 
+### Repacking WuWa files
+
+Unpack with the current version to record file order and 2 KiB sector
+boundaries. For encrypted archives, supply the same key or endpoint options
+on each command. The examples omit those options.
+
+```sh
+vrepak --engine wuthering-waves unpack original.pak -o files
+vrepak pack files rebuilt.pak --reuse-from original.pak
+```
+
+The optional `--reuse-from` flag corresponds to **Reuse blocks** in the GUI.
+Use a separate output file. The packer checks the source entry, decodes it
+and compares its bytes with the input before reusing its compressed blocks
+and padding. It compresses edited files again and rebuilds the headers and
+indexes. New files follow the usual pack settings. Without this flag the
+packer compresses every compressed entry from scratch.
+
+For uncompressed WuWa entries with header flags `0x09` and CustomData 2,
+the format stores a SHA-1 checksum of only the first 2048 encrypted bytes.
+Changes to the remaining bytes are outside that checksum. For a full content
+comparison use `vrepak diff` with the engine and key options for both paks.
+
 ### unpack manifest (`vrepak-manifest.json`)
 
 Unpacking records the selected files with their paths relative to the

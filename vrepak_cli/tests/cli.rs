@@ -480,6 +480,45 @@ fn wuwa_manifest_restores_archive_layout() {
 }
 
 #[test]
+fn wuwa_reuse_checks_edits_and_protects_the_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join("src")).unwrap();
+    std::fs::write(root.join("src/a"), b"before").unwrap();
+    std::fs::write(root.join("src/b"), vec![7; 150000]).unwrap();
+    let cmd = || {
+        let mut c = cargo_bin_cmd!("vrepak");
+        c.current_dir(root)
+            .args(["--engine", "wuthering-waves", "-a", &"42".repeat(32)]);
+        c
+    };
+    cmd()
+        .args(["pack", "src", "base.pak", "--compression", "Zlib"])
+        .assert()
+        .success();
+    cmd().args(["unpack", "base.pak"]).assert().success();
+    let original = std::fs::read(root.join("base.pak")).unwrap();
+    cmd()
+        .args(["pack", "base", "base.pak", "--reuse-from", "base.pak"])
+        .assert()
+        .failure();
+    assert_eq!(std::fs::read(root.join("base.pak")).unwrap(), original);
+    let repack = || {
+        cmd()
+            .args(["pack", "base", "out.pak", "--reuse-from", "base.pak"])
+            .assert()
+            .success();
+    };
+    repack();
+    assert_eq!(std::fs::read(root.join("out.pak")).unwrap(), original);
+    std::fs::write(root.join("base/a"), b"edited").unwrap();
+    repack();
+    cmd().args(["unpack", "out.pak"]).assert().success();
+    assert_eq!(std::fs::read(root.join("out/a")).unwrap(), b"edited");
+    assert_eq!(std::fs::read(root.join("out/b")).unwrap(), vec![7; 150000]);
+}
+
+#[test]
 fn wuwa_defaults_and_force() {
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("src");

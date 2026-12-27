@@ -316,20 +316,55 @@ impl PakReader {
         reader: &mut R,
         writer: &mut W,
     ) -> Result<(), super::Error> {
-        match self.pak.index.entries().get(path) {
-            Some(entry) => entry.read_file(
-                reader,
-                writer,
-                crate::entry::ReadContext {
-                    version: self.pak.version,
-                    compression: &self.pak.compression,
-                    key: &self.key,
-                    engine: self.engine,
-                    index_offset: self.pak.index_offset.unwrap_or(u64::MAX),
-                },
-            ),
-            None => Err(super::Error::MissingEntry(path.to_owned())),
+        let entry = self
+            .pak
+            .index
+            .entries()
+            .get(path)
+            .ok_or_else(|| super::Error::MissingEntry(path.to_owned()))?;
+        entry
+            .read_file(reader, writer, self.read_context())
+            .map(drop)
+    }
+
+    fn read_context(&self) -> crate::entry::ReadContext<'_> {
+        crate::entry::ReadContext {
+            version: self.pak.version,
+            compression: &self.pak.compression,
+            key: &self.key,
+            engine: self.engine,
+            index_offset: self.pak.index_offset.unwrap_or(u64::MAX),
         }
+    }
+
+    /// Return the source blocks only after normal checksum verification and
+    /// a complete byte comparison with the current input. Missing or changed
+    /// entries fall back to the caller's compressor.
+    #[cfg(feature = "compression")]
+    pub fn verified_compressed_entry<R: Read + Seek>(
+        &self,
+        reader: &mut R,
+        path: &str,
+        method: Compression,
+        input: &[u8],
+    ) -> Result<Option<PartialEntry<Vec<u8>>>, Error> {
+        let Some(info) = self.entry_info(path) else {
+            return Ok(None);
+        };
+        if self.engine != crate::Engine::WutheringWaves
+            || self.version() < Version::V11
+            || info.compression != Some(method)
+            || info.uncompressed_size != input.len() as u64
+        {
+            return Ok(None);
+        }
+        let entry = &self.pak.index.entries[path];
+        let mut decoded = Vec::with_capacity(input.len());
+        let stored = entry.read_file(reader, &mut decoded, self.read_context())?;
+        if decoded != input {
+            return Ok(None);
+        }
+        PartialEntry::from_compressed(entry, method, self.version(), &stored).map(Some)
     }
 
     pub fn files(&self) -> Vec<String> {
@@ -1110,6 +1145,42 @@ mod test {
                     }
                 }
             }
+        }
+
+        #[cfg(feature = "compression")]
+        #[test]
+        fn block_reuse_verifies_content_and_removes_padding_for_plain_output() {
+            let engine = crate::Engine::WutheringWaves;
+            let method = Compression::Zlib;
+            let builder = || PakBuilder::new().engine(engine).compression([method]);
+            let mut source = builder().key(test_key()).writer(
+                io::Cursor::new(vec![]),
+                Version::V12,
+                "../../../".into(),
+                Some(1),
+            );
+            let mut data: Vec<u8> = (0..140000).map(|i| (i % 251) as u8).collect();
+            source.write_file("file", true, &data).unwrap();
+            let mut archive = source.write_index().unwrap();
+            let reader = builder().key(test_key()).reader(&mut archive).unwrap();
+            let reuse = |archive: &mut io::Cursor<Vec<u8>>, input: &[u8]| {
+                reader.verified_compressed_entry(archive, "file", method, input)
+            };
+            let entry = reuse(&mut archive, &data).unwrap().unwrap();
+            let mut plain = builder().writer(
+                io::Cursor::new(vec![]),
+                Version::V12,
+                "../../../".into(),
+                Some(1),
+            );
+            plain.write_entry("file".into(), entry).unwrap();
+            let mut bytes = plain.write_index().unwrap();
+            let out = builder().reader(&mut bytes).unwrap();
+            assert_eq!(out.get("file", &mut bytes).unwrap(), data);
+            data[100000] ^= 1;
+            assert!(reuse(&mut archive, &data).unwrap().is_none());
+            archive.get_mut()[105] ^= 1;
+            assert!(reuse(&mut archive, &data).is_err());
         }
 
         fn test_key() -> aes::Aes256 {

@@ -454,7 +454,7 @@ impl Entry {
         reader: &mut R,
         buf: &mut W,
         ctx: ReadContext<'_>,
-    ) -> Result<(), Error> {
+    ) -> Result<Vec<u8>, Error> {
         #[allow(unused_variables)]
         let ReadContext {
             version,
@@ -630,7 +630,8 @@ impl Entry {
             }
         }
         buf.flush()?;
-        Ok(())
+        // Return the validated, decrypted buffer for optional block reuse.
+        Ok(data)
     }
 }
 

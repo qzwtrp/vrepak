@@ -102,6 +102,10 @@ struct ActionPack {
     )]
     compression: Option<vrepak::Compression>,
 
+    /// Reuse verified compressed blocks of unchanged files from a WuWa pak
+    #[arg(long)]
+    reuse_from: Option<PathBuf>,
+
     /// Path hash seed for V10+ (defaults to the manifest value or zero)
     #[arg(short, long)]
     path_hash_seed: Option<u64>,
@@ -768,6 +772,7 @@ fn pack(
             custom: args.wuwa_custom_data,
             encrypt_index: args.encrypt_index,
             seed: args.path_hash_seed,
+            reuse_from: args.reuse_from,
         },
         |path| {
             if let Some(p) = &progress {

@@ -16,6 +16,8 @@ pub struct PartialEntry<D: AsRef<[u8]>> {
     hash: Hash,
 }
 pub(crate) struct PartialBlock {
+    // A reused block can retain the source padding past its logical end.
+    logical_len: usize,
     data: Vec<u8>,
 }
 pub(crate) enum PartialEntryData<D> {
@@ -61,6 +63,68 @@ fn get_compression_slot(
 }
 
 impl<D: AsRef<[u8]>> PartialEntry<D> {
+    /// Reconstruct a compressed entry from validated WuWa blocks. Keep the
+    /// original padding for encrypted output, but hash only logical bytes here.
+    #[cfg(feature = "compression")]
+    pub(crate) fn from_compressed(
+        entry: &Entry,
+        method: Compression,
+        version: Version,
+        data: &[u8],
+    ) -> Result<Self> {
+        use sha1::{Digest, Sha1};
+        let invalid = || Error::Other("invalid source block layout".into());
+        let source = entry
+            .blocks
+            .as_ref()
+            .filter(|b| !b.is_empty())
+            .ok_or_else(invalid)?;
+        let mut pos =
+            Entry::get_serialized_size(version, entry.compression_slot, source.len() as u32);
+        let mut remaining = data;
+        let mut blocks = Vec::with_capacity(source.len());
+        let mut compressed_size = 0;
+        let mut digest = Sha1::new();
+        for block in source {
+            if block.start != pos || block.end <= pos {
+                return Err(invalid());
+            }
+            let logical_len = usize::try_from(block.end - pos).map_err(|_| invalid())?;
+            let len = if entry.is_encrypted() {
+                logical_len
+                    .checked_next_multiple_of(16)
+                    .ok_or_else(invalid)?
+            } else {
+                logical_len
+            };
+            let (stored, rest) = remaining.split_at_checked(len).ok_or_else(invalid)?;
+            digest.update(&stored[..logical_len]);
+            compressed_size += logical_len as u64;
+            blocks.push(PartialBlock {
+                logical_len,
+                data: stored.to_vec(),
+            });
+            pos = pos.checked_add(len as u64).ok_or_else(invalid)?;
+            remaining = rest;
+        }
+        if !remaining.is_empty() {
+            return Err(invalid());
+        }
+        let compression_block_size = if blocks.len() == 1 {
+            entry.uncompressed.try_into().map_err(|_| invalid())?
+        } else {
+            entry.compression_block_size
+        };
+        Ok(Self {
+            compression: Some(method),
+            compressed_size,
+            uncompressed_size: entry.uncompressed,
+            compression_block_size,
+            data: PartialEntryData::Blocks(blocks),
+            hash: Hash(digest.finalize().into()),
+        })
+    }
+
     pub(crate) fn build_entry(
         &self,
         version: Version,
@@ -97,7 +161,7 @@ impl<D: AsRef<[u8]>> PartialEntry<D> {
                         .iter()
                         .map(|block| {
                             let start = offset;
-                            offset += block.data.len() as u64;
+                            offset += block.logical_len as u64;
                             let end = offset;
                             Block { start, end }
                         })
@@ -196,7 +260,7 @@ impl<D: AsRef<[u8]>> PartialEntry<D> {
                     let mut pos = base;
                     for (block, chunk) in blocks.iter_mut().zip(chunks) {
                         block.start = pos;
-                        block.end = pos + chunk.data.len() as u64;
+                        block.end = pos + chunk.logical_len as u64;
                         encode(&mut chunk.data);
                         digest.update(&chunk.data);
                         pos += chunk.data.len() as u64;
@@ -214,7 +278,12 @@ impl<D: AsRef<[u8]>> PartialEntry<D> {
             }
             PartialEntryData::Blocks(blocks) => {
                 for block in blocks {
-                    writer.write_all(&block.data)?;
+                    let len = if crypt.is_some() {
+                        block.data.len()
+                    } else {
+                        block.logical_len
+                    };
+                    writer.write_all(&block.data[..len])?;
                 }
             }
         }
@@ -260,7 +329,10 @@ where
                 let data = compress(engine, compression, chunk)?;
                 compressed_size += data.len() as u64;
                 hasher.update(&data);
-                blocks.push(PartialBlock { data })
+                blocks.push(PartialBlock {
+                    logical_len: data.len(),
+                    data,
+                })
             }
 
             (PartialEntryData::Blocks(blocks), compressed_size)
