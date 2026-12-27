@@ -57,9 +57,7 @@ impl KeySource {
                 Some(g) => format!(
                     "endpoint main fallback (pak guid {g:032X} not in {dynamics} dynamic keys)"
                 ),
-                None => format!(
-                    "endpoint main fallback (no guid in pak, {dynamics} dynamic keys)"
-                ),
+                None => format!("endpoint main fallback (no guid in pak, {dynamics} dynamic keys)"),
             },
             KeySource::None => "none (no key supplied)".to_string(),
         }
@@ -122,7 +120,8 @@ pub fn fetch_json(endpoint: &str) -> Result<serde_json::Value, EndpointError> {
     }
     let resp = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(20))
-        .build().and_then(|client|client.get(url).send())
+        .build()
+        .and_then(|client| client.get(url).send())
         .map_err(|e| EndpointError::Http(e.without_url().to_string()))?;
     if !resp.status().is_success() {
         return Err(EndpointError::Http(format!(
@@ -133,16 +132,23 @@ pub fn fetch_json(endpoint: &str) -> Result<serde_json::Value, EndpointError> {
     use std::io::Read;
     const MAX_RESPONSE: u64 = 8 * 1024 * 1024;
     let mut bytes = Vec::new();
-    resp.take(MAX_RESPONSE+1).read_to_end(&mut bytes).map_err(|_|EndpointError::Http("reading response failed".into()))?;
-    if bytes.len() as u64 > MAX_RESPONSE {return Err(EndpointError::Http("response exceeds 8 MiB".into()))}
-    serde_json::from_slice(&bytes).map_err(|e|EndpointError::Json(e.to_string()))
+    resp.take(MAX_RESPONSE + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| EndpointError::Http("reading response failed".into()))?;
+    if bytes.len() as u64 > MAX_RESPONSE {
+        return Err(EndpointError::Http("response exceeds 8 MiB".into()));
+    }
+    serde_json::from_slice(&bytes).map_err(|e| EndpointError::Json(e.to_string()))
 }
 
 /// Evaluate JSONPath expression, return list of matched values.
 ///
 /// Uses `jsonpath_lib`. FModel uses Newtonsoft.Json JSONPath, which is
 /// compatible for the common `$['a', 'b']` multi-select used for AES.
-pub fn evaluate(json: &serde_json::Value, expression: &str) -> Result<Vec<serde_json::Value>, EndpointError> {
+pub fn evaluate(
+    json: &serde_json::Value,
+    expression: &str,
+) -> Result<Vec<serde_json::Value>, EndpointError> {
     let expr = normalize_expression(expression);
     let selected = jsonpath_lib::select(json, &expr)
         .map_err(|e| EndpointError::Expression(format!("{e} (expr: {expr})")))?;
@@ -154,26 +160,28 @@ pub fn parse_aes_key(s: &str) -> Result<[u8; 32], EndpointError> {
     let t = s.trim().trim_matches('"').trim().to_string();
     let err = || EndpointError::Aes("[redacted]".into());
     // try hex
-    let hex_part = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")).unwrap_or(&t);
-    if let Ok(bytes) = hex::decode(hex_part) {
-        if bytes.len() == 32 {
-            let mut out = [0u8; 32];
-            out.copy_from_slice(&bytes);
-            return Ok(out);
-        }
+    let hex_part = t
+        .strip_prefix("0x")
+        .or_else(|| t.strip_prefix("0X"))
+        .unwrap_or(&t);
+    if let Ok(bytes) = hex::decode(hex_part)
+        && bytes.len() == 32
+    {
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&bytes);
+        return Ok(out);
     }
     // try base64 (standard, no-pad tolerant)
     {
-        use base64::{engine::general_purpose, Engine as _};
+        use base64::{Engine as _, engine::general_purpose};
         if let Ok(bytes) = general_purpose::STANDARD
             .decode(t.trim_end_matches('=').to_string() + &"=".repeat((4 - t.len() % 4) % 4))
             .or_else(|_| general_purpose::STANDARD_NO_PAD.decode(t.trim_end_matches('=')))
+            && bytes.len() == 32
         {
-            if bytes.len() == 32 {
-                let mut out = [0u8; 32];
-                out.copy_from_slice(&bytes);
-                return Ok(out);
-            }
+            let mut out = [0u8; 32];
+            out.copy_from_slice(&bytes);
+            return Ok(out);
         }
     }
     Err(err())
@@ -240,9 +248,13 @@ pub fn resolve_keys(
             EndpointError::Validation("second element must be a list of dynamic keys".into())
         })?;
         for (i, item) in arr.iter().enumerate() {
-            let guid_v = item.get("guid").or_else(|| item.get("Guid")).or_else(|| item.get("GUID")).ok_or_else(|| {
-                EndpointError::Validation(format!("dynamicKeys[{i}] missing \"guid\""))
-            })?;
+            let guid_v = item
+                .get("guid")
+                .or_else(|| item.get("Guid"))
+                .or_else(|| item.get("GUID"))
+                .ok_or_else(|| {
+                    EndpointError::Validation(format!("dynamicKeys[{i}] missing \"guid\""))
+                })?;
             let key_v = item.get("key").or_else(|| item.get("Key")).ok_or_else(|| {
                 EndpointError::Validation(format!("dynamicKeys[{i}] missing \"key\""))
             })?;
@@ -252,11 +264,12 @@ pub fn resolve_keys(
             let key_s = value_to_string(key_v).ok_or_else(|| {
                 EndpointError::Validation(format!("dynamicKeys[{i}].key must be a string"))
             })?;
-            let (guid, guid_str) = parse_guid(&guid_s).map_err(|_| {
-                EndpointError::Validation(format!("dynamicKeys[{i}].guid invalid"))
-            })?;
+            let (guid, guid_str) = parse_guid(&guid_s)
+                .map_err(|_| EndpointError::Validation(format!("dynamicKeys[{i}].guid invalid")))?;
             let key = parse_aes_key(&key_s).map_err(|_| {
-                EndpointError::Validation(format!("dynamicKeys[{i}].key invalid (need 256-bit key)"))
+                EndpointError::Validation(format!(
+                    "dynamicKeys[{i}].key invalid (need 256-bit key)"
+                ))
             })?;
             let name = item
                 .get("name")
@@ -280,7 +293,9 @@ pub fn resolve_keys(
 }
 
 /// Fetch endpoint then resolve. Convenience for CLI/GUI `Send` + `Test`.
-pub fn fetch_and_resolve(config: &EndpointConfig) -> Result<(serde_json::Value, ResolvedKeys), EndpointError> {
+pub fn fetch_and_resolve(
+    config: &EndpointConfig,
+) -> Result<(serde_json::Value, ResolvedKeys), EndpointError> {
     let json = fetch_json(&config.endpoint)?;
     let resolved = resolve_keys(&json, &config.expression)?;
     Ok((json, resolved))
@@ -326,9 +341,14 @@ pub fn save_config(path: &std::path::Path, cfg: &EndpointConfig) -> std::io::Res
 
 pub fn default_config_path() -> std::path::PathBuf {
     if let Some(proj) = std::env::var_os("APPDATA") {
-        std::path::PathBuf::from(proj).join("vrepak").join("endpoint.json")
+        std::path::PathBuf::from(proj)
+            .join("vrepak")
+            .join("endpoint.json")
     } else if let Some(home) = std::env::var_os("HOME") {
-        std::path::PathBuf::from(home).join(".config").join("vrepak").join("endpoint.json")
+        std::path::PathBuf::from(home)
+            .join(".config")
+            .join("vrepak")
+            .join("endpoint.json")
     } else {
         std::path::PathBuf::from("endpoint.json")
     }
@@ -352,8 +372,13 @@ mod tests {
     fn errors_do_not_expose_keys() {
         let bad = "secret-but-malformed";
         assert!(!parse_aes_key(bad).unwrap_err().to_string().contains(bad));
-        let json=serde_json::json!({"main":bad});
-        assert!(!resolve_keys(&json,"$").unwrap_err().to_string().contains(bad));
+        let json = serde_json::json!({"main":bad});
+        assert!(
+            !resolve_keys(&json, "$")
+                .unwrap_err()
+                .to_string()
+                .contains(bad)
+        );
     }
 
     #[test]
@@ -367,7 +392,13 @@ mod tests {
         let j = sample_json();
         let r = resolve_keys(&j, "$['mainKey', 'dynamicKeys']").unwrap();
         assert_eq!(r.dynamic_keys.len(), 2);
-        assert_eq!(r.guid_strs(), vec!["B8BBEF2CF08D46FAAD154EA2B0F2856F", "434FF6B9EB0C49499655CF4F96316411"]);
+        assert_eq!(
+            r.guid_strs(),
+            vec![
+                "B8BBEF2CF08D46FAAD154EA2B0F2856F",
+                "434FF6B9EB0C49499655CF4F96316411"
+            ]
+        );
     }
 
     #[test]
@@ -403,7 +434,10 @@ mod tests {
 
     impl ResolvedKeys {
         fn guid_strs(&self) -> Vec<&str> {
-            self.dynamic_keys.iter().map(|d| d.guid_str.as_str()).collect()
+            self.dynamic_keys
+                .iter()
+                .map(|d| d.guid_str.as_str())
+                .collect()
         }
     }
 }

@@ -1,4 +1,7 @@
-#![allow(dead_code)]
+#![cfg_attr(
+    not(all(feature = "encryption", feature = "compression")),
+    allow(dead_code)
+)]
 mod data;
 mod entry;
 mod error;

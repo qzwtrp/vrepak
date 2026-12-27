@@ -384,7 +384,7 @@ fn endpoint_test(action: ActionEndpointTest) -> Result<(), vrepak::Error> {
             println!("main key: [redacted]");
             println!("dynamic keys: {}", resolved.dynamic_keys.len());
             for d in resolved.dynamic_keys.iter().take(10) {
-                println!("  {} => [redacted]",d.guid_str);
+                println!("  {} => [redacted]", d.guid_str);
             }
             if resolved.dynamic_keys.len() > 10 {
                 println!("  ... and {} more", resolved.dynamic_keys.len() - 10);

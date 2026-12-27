@@ -72,7 +72,7 @@ where
 mod test {
     #[test]
     fn test_read_counter() {
-        use byteorder::{ReadBytesExt, LE};
+        use byteorder::{LE, ReadBytesExt};
         use std::io::{Cursor, Seek, SeekFrom};
 
         let source = Cursor::new(vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
@@ -92,7 +92,7 @@ static AES_KEY: &str = "lNJbw660IOC+kU7cnVQ1oeqrXyhk4J6UAZrCBbcnp94=";
 
 fn test_read(version: vrepak::Version, _file_name: &str, bytes: &[u8]) {
     use aes::cipher::KeyInit;
-    use base64::{engine::general_purpose, Engine as _};
+    use base64::{Engine as _, engine::general_purpose};
     let key = general_purpose::STANDARD
         .decode(AES_KEY)
         .as_ref()
@@ -161,7 +161,7 @@ fn test_read(version: vrepak::Version, _file_name: &str, bytes: &[u8]) {
 
 fn test_write(_version: vrepak::Version, _file_name: &str, bytes: &[u8]) {
     use aes::cipher::KeyInit;
-    use base64::{engine::general_purpose, Engine as _};
+    use base64::{Engine as _, engine::general_purpose};
     let key = general_purpose::STANDARD
         .decode(AES_KEY)
         .as_ref()
@@ -193,7 +193,7 @@ fn test_write(_version: vrepak::Version, _file_name: &str, bytes: &[u8]) {
 
 fn test_rewrite_index(_version: vrepak::Version, _file_name: &str, bytes: &[u8]) {
     use aes::cipher::KeyInit;
-    use base64::{engine::general_purpose, Engine as _};
+    use base64::{Engine as _, engine::general_purpose};
     let key = general_purpose::STANDARD
         .decode(AES_KEY)
         .as_ref()

@@ -1,4 +1,4 @@
-use byteorder::{ReadBytesExt, WriteBytesExt, LE};
+use byteorder::{LE, ReadBytesExt, WriteBytesExt};
 
 pub trait BoolExt<T, E, F: FnOnce() -> Result<T, E>> {
     fn then_try(&self, f: F) -> Result<Option<T>, E>;
@@ -69,7 +69,8 @@ impl<R: std::io::Read> ReadExt for R {
     fn read_string(&mut self) -> Result<String, super::Error> {
         let len = self.read_i32::<LE>()?;
         if len < 0 {
-            let chars = self.read_array_len(len.unsigned_abs() as usize, |r| Ok(r.read_u16::<LE>()?))?;
+            let chars =
+                self.read_array_len(len.unsigned_abs() as usize, |r| Ok(r.read_u16::<LE>()?))?;
             let length = chars.iter().position(|&c| c == 0).unwrap_or(chars.len());
             Ok(String::from_utf16(&chars[..length])?)
         } else {
@@ -83,7 +84,9 @@ impl<R: std::io::Read> ReadExt for R {
         use std::io::Read;
         let mut buf = Vec::new();
         self.take(len as u64).read_to_end(&mut buf)?;
-        if buf.len() != len {return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into())}
+        if buf.len() != len {
+            return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+        }
         Ok(buf)
     }
 }

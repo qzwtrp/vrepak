@@ -68,11 +68,19 @@ fn aes_from_bytes(bytes: &[u8; 32]) -> aes::Aes256 {
 
 use vrepak_endpoint::KeySource;
 
-fn fetch_keys(endpoint: Option<String>, expression: Option<String>) -> Result<Option<vrepak_endpoint::ResolvedKeys>, String> {
-    endpoint.filter(|s| !s.trim().is_empty()).map(|ep| {
-        let cfg = vrepak_endpoint::EndpointConfig::new(ep,expression.unwrap_or_default());
-        vrepak_endpoint::fetch_and_resolve(&cfg).map(|(_,keys)|keys).map_err(|e|e.to_string())
-    }).transpose()
+fn fetch_keys(
+    endpoint: Option<String>,
+    expression: Option<String>,
+) -> Result<Option<vrepak_endpoint::ResolvedKeys>, String> {
+    endpoint
+        .filter(|s| !s.trim().is_empty())
+        .map(|ep| {
+            let cfg = vrepak_endpoint::EndpointConfig::new(ep, expression.unwrap_or_default());
+            vrepak_endpoint::fetch_and_resolve(&cfg)
+                .map(|(_, keys)| keys)
+                .map_err(|e| e.to_string())
+        })
+        .transpose()
 }
 
 fn resolve_key_for_pak(
@@ -81,12 +89,18 @@ fn resolve_key_for_pak(
     endpoint: Option<String>,
     expression: Option<String>,
 ) -> Result<(Option<aes::Aes256>, KeySource, Option<String>), String> {
-    let keys=if explicit_key.is_some(){None}else{fetch_keys(endpoint,expression)?};
-    resolve_cached(pak_path,explicit_key,keys.as_ref())
+    let keys = if explicit_key.is_some() {
+        None
+    } else {
+        fetch_keys(endpoint, expression)?
+    };
+    resolve_cached(pak_path, explicit_key, keys.as_ref())
 }
 
 fn resolve_cached(
-    pak_path:&str,explicit_key:Option<String>,resolved:Option<&vrepak_endpoint::ResolvedKeys>,
+    pak_path: &str,
+    explicit_key: Option<String>,
+    resolved: Option<&vrepak_endpoint::ResolvedKeys>,
 ) -> Result<(Option<aes::Aes256>, KeySource, Option<String>), String> {
     if let Some(k) = explicit_key {
         if k.trim().is_empty() {
@@ -102,7 +116,7 @@ fn resolve_cached(
             })
             .map_err(|e| e.to_string());
     }
-    if let Some(resolved)=resolved {
+    if let Some(resolved) = resolved {
         let guid = File::open(pak_path)
             .ok()
             .and_then(|mut f| vrepak::PakReader::peek_encryption_guid(&mut BufReader::new(&mut f)));
@@ -230,10 +244,10 @@ fn pak_diff_text(
     fn open(
         pak_path: &str,
         aes_key: &Option<String>,
-        keys:Option<&vrepak_endpoint::ResolvedKeys>,
+        keys: Option<&vrepak_endpoint::ResolvedKeys>,
         engine: vrepak::Engine,
     ) -> Result<vrepak::PakReader, String> {
-        let (key,_,_) = resolve_cached(pak_path,aes_key.clone(),keys)?;
+        let (key, _, _) = resolve_cached(pak_path, aes_key.clone(), keys)?;
         let mut builder = vrepak::PakBuilder::new().engine(engine);
         if let Some(k) = key {
             builder = builder.key(k);
@@ -251,7 +265,11 @@ fn pak_diff_text(
         Ok(hasher.finalize().to_vec())
     }
 
-    let keys=if aes_key.is_some(){None}else{fetch_keys(endpoint,expression)?};
+    let keys = if aes_key.is_some() {
+        None
+    } else {
+        fetch_keys(endpoint, expression)?
+    };
     let pak1 = open(pak_path1, &aes_key, keys.as_ref(), engine)?;
     let pak2 = open(pak_path2, &aes_key, keys.as_ref(), engine)?;
     let prefix = std::path::Path::new("../../../");
@@ -316,7 +334,9 @@ fn redact_keys(value: &mut serde_json::Value) {
     match value {
         serde_json::Value::Object(o) => o.values_mut().for_each(redact_keys),
         serde_json::Value::Array(a) => a.iter_mut().for_each(redact_keys),
-        serde_json::Value::String(s) if vrepak_endpoint::parse_aes_key(s).is_ok() => *s="[redacted]".into(),
+        serde_json::Value::String(s) if vrepak_endpoint::parse_aes_key(s).is_ok() => {
+            *s = "[redacted]".into()
+        }
         _ => {}
     }
 }
@@ -523,39 +543,66 @@ impl GuiApp {
         )
     }
 
-    fn on_read(&mut self, list:bool) {
-        if self.busy || self.pak_path.trim().is_empty() {return}
-        let path=self.pak_path.clone();
-        let (ep,ex)=self.endpoint_args();
-        let aes=(!self.aes_key.trim().is_empty()).then(||self.aes_key.clone());
-        let engine=self.engine.unwrap_or_default();
-        self.set_status("Reading archive…",StatusKind::Info);
-        self.spawn_job(move ||{
-            let read=if list {pak_list_text} else {pak_info_text};
-            match read(&path,aes,ep,ex,engine) {
-                Ok(text)=>JobResult::Pak{text,ok:true,status:"Archive loaded.".into()},
-                Err(text)=>JobResult::Pak{status:format!("Read failed: {text}"),text,ok:false}
+    fn on_read(&mut self, list: bool) {
+        if self.busy || self.pak_path.trim().is_empty() {
+            return;
+        }
+        let path = self.pak_path.clone();
+        let (ep, ex) = self.endpoint_args();
+        let aes = (!self.aes_key.trim().is_empty()).then(|| self.aes_key.clone());
+        let engine = self.engine.unwrap_or_default();
+        self.set_status("Reading archive…", StatusKind::Info);
+        self.spawn_job(move || {
+            let read = if list { pak_list_text } else { pak_info_text };
+            match read(&path, aes, ep, ex, engine) {
+                Ok(text) => JobResult::Pak {
+                    text,
+                    ok: true,
+                    status: "Archive loaded.".into(),
+                },
+                Err(text) => JobResult::Pak {
+                    status: format!("Read failed: {text}"),
+                    text,
+                    ok: false,
+                },
             }
         });
     }
 
     fn on_unpack(&mut self) {
-        if self.busy || self.pak_path.trim().is_empty() {return}
-        let path=self.pak_path.clone();
-        let output=PathBuf::from(&path).with_extension("");
-        let (ep,ex)=self.endpoint_args();
-        let aes=(!self.aes_key.trim().is_empty()).then(||self.aes_key.clone());
-        let engine=self.engine.unwrap_or_default();
-        let store=self.store_keys;
+        if self.busy || self.pak_path.trim().is_empty() {
+            return;
+        }
+        let path = self.pak_path.clone();
+        let output = PathBuf::from(&path).with_extension("");
+        let (ep, ex) = self.endpoint_args();
+        let aes = (!self.aes_key.trim().is_empty()).then(|| self.aes_key.clone());
+        let engine = self.engine.unwrap_or_default();
+        let store = self.store_keys;
         self.set_status("Unpacking…", StatusKind::Info);
-        self.spawn_job(move ||{
-            let result=resolve_key_for_pak(&path,aes,ep,ex).and_then(|(key,source,hex)|{
-                pak_unpack_with_key(&path,&output.to_string_lossy(),key,engine,hex.filter(|_|store),Some(source.describe()))
-                    .map(|msg|format!("{msg} [key: {}]",source.describe()))
+        self.spawn_job(move || {
+            let result = resolve_key_for_pak(&path, aes, ep, ex).and_then(|(key, source, hex)| {
+                pak_unpack_with_key(
+                    &path,
+                    &output.to_string_lossy(),
+                    key,
+                    engine,
+                    hex.filter(|_| store),
+                    Some(source.describe()),
+                )
+                .map(|msg| format!("{msg} [key: {}]", source.describe()))
             });
             match result {
-                Ok(text)=>JobResult::Pak{status:text.clone(),text,ok:true},
-                Err(text)=>JobResult::Pak{status:format!("Unpack failed: {text}"),text,ok:false}
+                Ok(text) => JobResult::Pak {
+                    status: text.clone(),
+                    text,
+                    ok: true,
+                },
+                Err(text) => JobResult::Pak {
+                    status: format!("Unpack failed: {text}"),
+                    text,
+                    ok: false,
+                },
             }
         });
     }
@@ -611,10 +658,10 @@ impl GuiApp {
                     .hint_text(hint)
                     .desired_width(w),
             );
-            if let Some(b) = button_text {
-                if ui.button(b).clicked() {
-                    clicked = true;
-                }
+            if let Some(b) = button_text
+                && ui.button(b).clicked()
+            {
+                clicked = true;
             }
         });
         clicked
@@ -678,17 +725,19 @@ impl GuiApp {
             &mut self.pak_path,
             r"C:\games\pakchunk0.pak",
             Some("…"),
-        ) {
-            if let Some(p) = rfd::FileDialog::new()
-                .add_filter("Unreal pak", &["pak"])
-                .pick_file()
-            {
-                self.pak_path = p.to_string_lossy().into_owned();
-            }
+        ) && let Some(p) = rfd::FileDialog::new()
+            .add_filter("Unreal pak", &["pak"])
+            .pick_file()
+        {
+            self.pak_path = p.to_string_lossy().into_owned();
         }
-        ui.horizontal(|ui|{
+        ui.horizontal(|ui| {
             ui.label("AES key (optional if endpoint set)");
-            ui.add(egui::TextEdit::singleline(&mut self.aes_key).password(true).hint_text("0x..."));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.aes_key)
+                    .password(true)
+                    .hint_text("0x..."),
+            );
         });
         ui.horizontal(|ui| {
             if ui.button("Info").clicked() {
@@ -728,12 +777,11 @@ impl GuiApp {
             &mut self.pack_input,
             r"C:\mods\mymod",
             Some("…"),
-        ) {
-            if let Some(p) = rfd::FileDialog::new().pick_folder() {
-                self.pack_input = p.to_string_lossy().into_owned();
-                if self.pack_output.trim().is_empty() {
-                    self.pack_output = format!("{}.pak", self.pack_input);
-                }
+        ) && let Some(p) = rfd::FileDialog::new().pick_folder()
+        {
+            self.pack_input = p.to_string_lossy().into_owned();
+            if self.pack_output.trim().is_empty() {
+                self.pack_output = format!("{}.pak", self.pack_input);
             }
         }
         Self::field_row(
@@ -810,8 +858,11 @@ impl GuiApp {
         let input = self.pack_input.clone();
         let output = if self.pack_output.trim().is_empty() {
             match vrepak_app::default_output(std::path::Path::new(&input)) {
-                Ok(p)=>p.to_string_lossy().into_owned(),
-                Err(e)=>{self.set_status(e.to_string(),StatusKind::Err);return}
+                Ok(p) => p.to_string_lossy().into_owned(),
+                Err(e) => {
+                    self.set_status(e.to_string(), StatusKind::Err);
+                    return;
+                }
             }
         } else {
             self.pack_output.clone()
@@ -863,10 +914,18 @@ impl GuiApp {
         let engine = self.engine;
         self.set_status("Packing…", StatusKind::Info);
         self.spawn_job(move || {
-            let endpoint_bytes=if explicit_bytes.is_some(){None}else{
-                match fetch_keys(ep,ex) {
-                    Ok(keys)=>keys.map(|k|k.main_key),
-                    Err(text)=>return JobResult::Pack{status:format!("Endpoint failed: {text}"),text,ok:false}
+            let endpoint_bytes = if explicit_bytes.is_some() {
+                None
+            } else {
+                match fetch_keys(ep, ex) {
+                    Ok(keys) => keys.map(|k| k.main_key),
+                    Err(text) => {
+                        return JobResult::Pack {
+                            status: format!("Endpoint failed: {text}"),
+                            text,
+                            ok: false,
+                        };
+                    }
                 }
             };
             match vrepak_app::pack(
@@ -916,7 +975,7 @@ impl eframe::App for GuiApp {
                 ui.selectable_value(&mut self.tab, Tab::Pack, "Pack");
                 ui.separator();
                 ui.label("Engine");
-                ui.selectable_value(&mut self.engine,None,"Auto (manifest on pack)");
+                ui.selectable_value(&mut self.engine, None, "Auto (manifest on pack)");
                 ui.selectable_value(&mut self.engine, Some(vrepak::Engine::Stock), "Stock UE");
                 ui.selectable_value(
                     &mut self.engine,
@@ -934,18 +993,16 @@ impl eframe::App for GuiApp {
                 ui.label(concat!("vrepak-gui ", env!("CARGO_PKG_VERSION"), " (native)"));
                 ui.colored_label(self.status.1.color(), &self.status.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Online Evaluator").clicked() {
-                        if let Err(e) = open::that("https://jsonpath.com/") {
+                    if ui.button("Online Evaluator").clicked()
+                        && let Err(e) = open::that("https://jsonpath.com/") {
                             self.set_status(format!("Cannot open browser: {e}"), StatusKind::Err);
                         }
-                    }
-                    if ui.button("Expression Syntax").clicked() {
-                        if let Err(e) = open::that(
+                    if ui.button("Expression Syntax").clicked()
+                        && let Err(e) = open::that(
                             "https://github.com/4sval/FModel/wiki/Settings-Explanation#endpoint-configuration",
                         ) {
                             self.set_status(format!("Cannot open browser: {e}"), StatusKind::Err);
                         }
-                    }
                     if ui.button("OK").clicked() {
                         self.on_ok();
                     }
@@ -982,17 +1039,18 @@ fn main() -> eframe::Result<()> {
 mod tests {
     use super::*;
     #[test]
-    fn hides_keys_in_endpoint_preview(){
-        let mut value=serde_json::json!({"key":"42".repeat(32),"nested":[{"key":"ab".repeat(32),"name":"demo"}]});
+    fn hides_keys_in_endpoint_preview() {
+        let mut value = serde_json::json!({"key":"42".repeat(32),"nested":[{"key":"ab".repeat(32),"name":"demo"}]});
         redact_keys(&mut value);
-        assert_eq!(value["key"],"[redacted]");
-        assert_eq!(value["nested"][0]["key"],"[redacted]");
-        assert_eq!(value["nested"][0]["name"],"demo");
+        assert_eq!(value["key"], "[redacted]");
+        assert_eq!(value["nested"][0]["key"], "[redacted]");
+        assert_eq!(value["nested"][0]["name"], "demo");
     }
 
     #[test]
-    fn explicit_key_skips_endpoint(){
-        let (_,source,_)=resolve_key_for_pak("",Some("42".repeat(32)),Some("invalid".into()),None).unwrap();
-        assert_eq!(source,KeySource::Explicit);
+    fn explicit_key_skips_endpoint() {
+        let (_, source, _) =
+            resolve_key_for_pak("", Some("42".repeat(32)), Some("invalid".into()), None).unwrap();
+        assert_eq!(source, KeySource::Explicit);
     }
 }

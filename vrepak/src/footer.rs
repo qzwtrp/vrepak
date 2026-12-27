@@ -1,10 +1,10 @@
 use crate::{
-    ext::{BoolExt, WriteExt},
     Hash,
+    ext::{BoolExt, WriteExt},
 };
 
-use super::{ext::ReadExt, Compression, Version, VersionMajor};
-use byteorder::{ReadBytesExt, WriteBytesExt, LE};
+use super::{Compression, Version, VersionMajor, ext::ReadExt};
+use byteorder::{LE, ReadBytesExt, WriteBytesExt};
 use std::str::FromStr;
 
 #[derive(Debug)]

@@ -75,8 +75,8 @@ impl PakManifest {
     }
 
     pub fn from_json(s: &str) -> Result<Self, crate::Error> {
-        let manifest: Self =
-            serde_json::from_str(s).map_err(|e| crate::Error::Other(format!("manifest parse: {e}")))?;
+        let manifest: Self = serde_json::from_str(s)
+            .map_err(|e| crate::Error::Other(format!("manifest parse: {e}")))?;
         let mut paths = std::collections::HashSet::new();
         if manifest.files.iter().any(|f| !paths.insert(&f.path)) {
             return Err(crate::Error::Other("duplicate manifest path".into()));
@@ -107,14 +107,26 @@ impl PakManifest {
     where
         F: FnMut(&str) -> Option<(String, Option<String>)>,
     {
-        Self::from_selection(reader, engine, index_key_hex, reader.files().into_iter().map(|p| (p.clone(), p)), key_hex_for)
+        Self::from_selection(
+            reader,
+            engine,
+            index_key_hex,
+            reader.files().into_iter().map(|p| (p.clone(), p)),
+            key_hex_for,
+        )
     }
 
     /// Include only extracted files, with both their archive and on-disk paths.
     pub fn from_selection<F>(
-        reader: &crate::PakReader, engine: crate::Engine, index_key_hex: Option<String>,
-        selected: impl IntoIterator<Item=(String,String)>, mut key_hex_for: F,
-    ) -> Self where F: FnMut(&str) -> Option<(String, Option<String>)> {
+        reader: &crate::PakReader,
+        engine: crate::Engine,
+        index_key_hex: Option<String>,
+        selected: impl IntoIterator<Item = (String, String)>,
+        mut key_hex_for: F,
+    ) -> Self
+    where
+        F: FnMut(&str) -> Option<(String, Option<String>)>,
+    {
         let index_encrypted = reader.encrypted_index();
         let mut manifest = Self::new(
             engine,
@@ -171,9 +183,8 @@ impl PakManifest {
 
     pub fn save(&self, dir: &std::path::Path) -> Result<(), crate::Error> {
         let text = self.to_json_pretty()?;
-        std::fs::write(dir.join(MANIFEST_FILENAME), text).map_err(|e| {
-            crate::Error::Other(format!("manifest write: {e}"))
-        })?;
+        std::fs::write(dir.join(MANIFEST_FILENAME), text)
+            .map_err(|e| crate::Error::Other(format!("manifest write: {e}")))?;
         Ok(())
     }
 }
@@ -196,7 +207,9 @@ mod test {
             path: "a/b.uasset".to_string(),
             compression: Some("Zlib".to_string()),
             encrypted: true,
-            key: Some("0x00112233445566778899AABBCCDDEEFF00112233445566778899AABBCCDDEEFF".to_string()),
+            key: Some(
+                "0x00112233445566778899AABBCCDDEEFF00112233445566778899AABBCCDDEEFF".to_string(),
+            ),
             key_source: Some("endpoint dynamic".to_string()),
             custom_data: 2,
             compressed_size: 100,

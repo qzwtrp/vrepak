@@ -1,7 +1,7 @@
-use crate::{data::build_partial_entry, Error, Hash};
+use crate::{Error, Hash, data::build_partial_entry};
 
-use super::{ext::BoolExt, ext::ReadExt, Compression, Version, VersionMajor};
-use byteorder::{ReadBytesExt, WriteBytesExt, LE};
+use super::{Compression, Version, VersionMajor, ext::BoolExt, ext::ReadExt};
+use byteorder::{LE, ReadBytesExt, WriteBytesExt};
 use std::io;
 
 #[derive(Debug, PartialEq, Clone, Copy)]
@@ -125,12 +125,17 @@ fn wuwa_scramble(bits: u32) -> u32 {
         | ((bits & (1 << 31)) >> 2)
 }
 
+pub(crate) struct ReadContext<'a> {
+    pub version: Version,
+    pub compression: &'a [Option<Compression>],
+    pub key: &'a super::Key,
+    pub engine: super::Engine,
+    pub index_offset: u64,
+}
+
 impl Entry {
     pub fn is_encrypted(&self) -> bool {
         0 != (self.flags & 1)
-    }
-    pub fn is_deleted(&self) -> bool {
-        0 != (self.flags >> 1) & 1
     }
     pub fn get_serialized_size(
         version: super::Version,
@@ -171,7 +176,13 @@ impl Entry {
         crypt: Option<WriteCrypt>,
     ) -> Result<Self, Error> {
         let partial_entry = build_partial_entry(allowed_compression, data)?;
-        partial_entry.write(writer, version, compression_slots, crypt, crypt.map_or(0, |c| c.custom_data))
+        partial_entry.write(
+            writer,
+            version,
+            compression_slots,
+            crypt,
+            crypt.map_or(0, |c| c.custom_data),
+        )
     }
 
     pub fn read<R: io::Read>(
@@ -306,7 +317,9 @@ impl Entry {
         let blocks = if compression_block_count == 1 && !encrypted {
             Some(vec![Block {
                 start: offset_base,
-                end: offset_base.checked_add(compressed).ok_or_else(|| Error::Other("block offset overflow".into()))?,
+                end: offset_base
+                    .checked_add(compressed)
+                    .ok_or_else(|| Error::Other("block offset overflow".into()))?,
             }])
         } else if compression_block_count > 0 {
             let mut index = offset_base;
@@ -430,30 +443,47 @@ impl Entry {
     pub fn read_file<R: io::Read + io::Seek, W: io::Write>(
         &self,
         reader: &mut R,
-        version: Version,
-        compression: &[Option<Compression>],
-        #[allow(unused)] key: &super::Key,
         buf: &mut W,
-        #[allow(unused)] engine: super::Engine,
-        index_offset: u64,
-    ) -> Result<(), super::Error> {
+        ctx: ReadContext<'_>,
+    ) -> Result<(), Error> {
+        #[allow(unused_variables)]
+        let ReadContext {
+            version,
+            compression,
+            key,
+            engine,
+            index_offset,
+        } = ctx;
         let invalid = || Error::Other(format!("invalid data bounds at {}", self.offset));
-        let method = self.compression_slot.map(|slot| {
-            compression.get(slot as usize).copied().flatten()
-                .ok_or_else(|| Error::Other(format!("unsupported compression slot {}",slot)))
-        }).transpose()?;
-        if self.offset >= index_offset {return Err(invalid())}
+        let method = self
+            .compression_slot
+            .map(|slot| {
+                compression
+                    .get(slot as usize)
+                    .copied()
+                    .flatten()
+                    .ok_or_else(|| Error::Other(format!("unsupported compression slot {}", slot)))
+            })
+            .transpose()?;
+        if self.offset >= index_offset {
+            return Err(invalid());
+        }
         reader.seek(io::SeekFrom::Start(self.offset))?;
         let header = Entry::read(reader, version)?;
         let data_offset = reader.stream_position()?;
         let stored = if self.is_encrypted() {
             self.compressed.checked_add(15).ok_or_else(invalid)? & !15
-        } else {self.compressed};
-        if data_offset.checked_add(stored).is_none_or(|end| end > index_offset) {
+        } else {
+            self.compressed
+        };
+        if data_offset
+            .checked_add(stored)
+            .is_none_or(|end| end > index_offset)
+        {
             return Err(invalid());
         }
         #[allow(unused_mut)]
-        let mut data = reader.read_len(stored.try_into().map_err(|_|invalid())?)?;
+        let mut data = reader.read_len(stored.try_into().map_err(|_| invalid())?)?;
         let hash = header.hash.ok_or_else(invalid)?;
         let valid = crate::pak::hash(&data[..self.compressed as usize]).0 == hash.0;
         if self.is_encrypted() {
@@ -484,11 +514,16 @@ impl Entry {
 
         // Older vrepak wrote file digests before encryption.
         if !valid && (!self.is_encrypted() || crate::pak::hash(&data).0 != hash.0) {
-            return Err(Error::Other(format!("file checksum mismatch at {}", self.offset)));
+            return Err(Error::Other(format!(
+                "file checksum mismatch at {}",
+                self.offset
+            )));
         }
         match method {
             None => {
-                if self.uncompressed != data.len() as u64 {return Err(invalid())}
+                if self.uncompressed != data.len() as u64 {
+                    return Err(invalid());
+                }
                 buf.write_all(&data)?;
             }
             #[cfg(not(feature = "compression"))]
@@ -497,40 +532,71 @@ impl Entry {
             Some(comp) => {
                 let base = if version.version_major() >= VersionMajor::RelativeChunkOffsets {
                     data_offset - self.offset
-                } else {data_offset};
-                let whole = [Block {start: base, end: base.checked_add(data.len() as u64).ok_or_else(invalid)?}];
+                } else {
+                    data_offset
+                };
+                let whole = [Block {
+                    start: base,
+                    end: base.checked_add(data.len() as u64).ok_or_else(invalid)?,
+                }];
                 let blocks = self.blocks.as_deref().unwrap_or(&whole);
-                let step = if blocks.len()==1 {self.uncompressed} else {self.compression_block_size as u64};
-                if step == 0 || self.uncompressed.div_ceil(step) != blocks.len() as u64 {return Err(invalid())}
+                let step = if blocks.len() == 1 {
+                    self.uncompressed
+                } else {
+                    self.compression_block_size as u64
+                };
+                if step == 0 || self.uncompressed.div_ceil(step) != blocks.len() as u64 {
+                    return Err(invalid());
+                }
                 let mut remaining = self.uncompressed;
                 for block in blocks {
-                    let offset = |p: u64| p.checked_sub(base).and_then(|n| usize::try_from(n).ok()).ok_or_else(invalid);
-                    let input = data.get(offset(block.start)?..offset(block.end)?).ok_or_else(invalid)?;
+                    let offset = |p: u64| {
+                        p.checked_sub(base)
+                            .and_then(|n| usize::try_from(n).ok())
+                            .ok_or_else(invalid)
+                    };
+                    let input = data
+                        .get(offset(block.start)?..offset(block.end)?)
+                        .ok_or_else(invalid)?;
                     let count = step.min(remaining);
                     let failed = || Error::DecompressionFailed(comp);
                     let mut stream = |decoder: &mut dyn io::Read| -> Result<(), Error> {
                         use std::io::Read;
                         let copied = io::copy(&mut decoder.take(count), buf)?;
-                        if copied != count || decoder.read(&mut [0])? != 0 {return Err(failed())}
+                        if copied != count || decoder.read(&mut [0])? != 0 {
+                            return Err(failed());
+                        }
                         Ok(())
                     };
                     match comp {
                         Compression::Zlib => stream(&mut flate2::read::ZlibDecoder::new(input))?,
                         Compression::Gzip => stream(&mut flate2::read::GzDecoder::new(input))?,
                         Compression::Zstd => stream(&mut zstd::stream::read::Decoder::new(input)?)?,
-                        #[cfg(not(feature="oodle"))]
+                        #[cfg(not(feature = "oodle"))]
                         Compression::Oodle => return Err(Error::Oodle),
                         _ => {
                             // Native decoders need a contiguous output slice. Bound scratch space per block.
-                            if count > 64 * 1024 * 1024 {return Err(Error::Other("compression block exceeds 64 MiB".into()))}
-                            let mut decoded = vec![0;count as usize];
+                            if count > 64 * 1024 * 1024 {
+                                return Err(Error::Other(
+                                    "compression block exceeds 64 MiB".into(),
+                                ));
+                            }
+                            let mut decoded = vec![0; count as usize];
                             let written = match comp {
-                                Compression::LZ4 => lz4_flex::block::decompress_into(input, &mut decoded).map_err(|_|failed())?,
-                                #[cfg(feature="oodle")]
-                                Compression::Oodle => oodle_loader::oodle()?.decompress(input,&mut decoded).try_into().map_err(|_|failed())?,
+                                Compression::LZ4 => {
+                                    lz4_flex::block::decompress_into(input, &mut decoded)
+                                        .map_err(|_| failed())?
+                                }
+                                #[cfg(feature = "oodle")]
+                                Compression::Oodle => oodle_loader::oodle()?
+                                    .decompress(input, &mut decoded)
+                                    .try_into()
+                                    .map_err(|_| failed())?,
                                 _ => return Err(failed()),
                             };
-                            if written != decoded.len() {return Err(failed())}
+                            if written != decoded.len() {
+                                return Err(failed());
+                            }
                             buf.write_all(&decoded)?;
                         }
                     }
@@ -618,11 +684,7 @@ mod test {
         };
         let mut buf = vec![];
         entry
-            .write_encoded(
-                &mut buf,
-                super::Version::V11,
-                crate::Engine::WutheringWaves,
-            )
+            .write_encoded(&mut buf, super::Version::V11, crate::Engine::WutheringWaves)
             .unwrap();
         let back = super::Entry::read_encoded(
             &mut std::io::Cursor::new(&buf),

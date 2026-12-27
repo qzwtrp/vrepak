@@ -4,7 +4,7 @@ use crate::{Compression, Error, PartialEntry};
 
 use super::ext::{ReadExt, WriteExt};
 use super::{Version, VersionMajor};
-use byteorder::{ReadBytesExt, WriteBytesExt, LE};
+use byteorder::{LE, ReadBytesExt, WriteBytesExt};
 use std::collections::BTreeMap;
 use std::io::{self, Read, Seek, Write};
 
@@ -107,18 +107,19 @@ impl PakBuilder {
             (super::Engine::WutheringWaves, super::Version::V11) => super::Version::V12,
             _ => version,
         };
-        PakWriter::new_inner(
+        let mut pak = Pak::new(version, mount_point, path_hash_seed);
+        pak.encrypted_index = self
+            .encrypt_index
+            .unwrap_or(!matches!(self.key, super::Key::None));
+        pak.encryption_guid = self.encryption_guid;
+        PakWriter {
+            pak,
             writer,
-            self.key,
-            version,
-            mount_point,
-            path_hash_seed,
-            self.allowed_compression,
-            self.engine,
-            self.encryption_guid,
-            self.wuwa_custom_data,
-            self.encrypt_index,
-        )
+            key: self.key,
+            allowed_compression: self.allowed_compression,
+            engine: self.engine,
+            wuwa_custom_data: self.wuwa_custom_data,
+        }
     }
 }
 
@@ -146,7 +147,6 @@ pub struct PakWriter<W: Write + Seek> {
     key: super::Key,
     allowed_compression: Vec<Compression>,
     engine: super::Engine,
-    encryption_guid: Option<u128>,
     wuwa_custom_data: u8,
 }
 
@@ -201,10 +201,6 @@ impl Index {
         &self.entries
     }
 
-    fn into_entries(self) -> BTreeMap<String, super::entry::Entry> {
-        self.entries
-    }
-
     fn add_entry(&mut self, path: String, entry: super::entry::Entry) {
         self.entries.insert(path, entry);
     }
@@ -224,16 +220,23 @@ fn decrypt(key: &super::Key, bytes: &mut [u8]) -> Result<(), super::Error> {
 }
 
 fn prepare_index(buf: &mut Vec<u8>, key: &super::Key, encrypted: bool) -> Result<Hash, Error> {
-    if !encrypted { return Ok(hash(buf)); }
+    if !encrypted {
+        return Ok(hash(buf));
+    }
     #[cfg(not(feature = "encryption"))]
-    { let _ = key; Err(Error::Encryption) }
+    {
+        let _ = key;
+        Err(Error::Encryption)
+    }
     #[cfg(feature = "encryption")]
     {
         use aes::cipher::BlockEncrypt;
-        let super::Key::Some(key) = key else { return Err(Error::Encrypted) };
+        let super::Key::Some(key) = key else {
+            return Err(Error::Encrypted);
+        };
         crate::entry::pad16(buf);
         let digest = hash(buf);
-        for block in buf.chunks_exact_mut(16) {
+        for block in buf.as_chunks_mut::<16>().0 {
             key.encrypt_block(aes::Block::from_mut_slice(block));
         }
         Ok(digest)
@@ -302,12 +305,14 @@ impl PakReader {
         match self.pak.index.entries().get(path) {
             Some(entry) => entry.read_file(
                 reader,
-                self.pak.version,
-                &self.pak.compression,
-                &self.key,
                 writer,
-                self.engine,
-                self.pak.index_offset.unwrap_or(u64::MAX),
+                crate::entry::ReadContext {
+                    version: self.pak.version,
+                    compression: &self.pak.compression,
+                    key: &self.key,
+                    engine: self.engine,
+                    index_offset: self.pak.index_offset.unwrap_or(u64::MAX),
+                },
             ),
             None => Err(super::Error::MissingEntry(path.to_owned())),
         }
@@ -371,7 +376,6 @@ impl PakReader {
         mut writer: W,
     ) -> Result<PakWriter<W>, super::Error> {
         writer.seek(io::SeekFrom::Start(self.pak.index_offset.unwrap()))?;
-        let encryption_guid = self.pak.encryption_guid;
         Ok(PakWriter {
             allowed_compression: self.pak.compression.iter().filter_map(|c| *c).collect(),
             pak: self.pak,
@@ -380,41 +384,12 @@ impl PakReader {
             engine: self.engine,
             // rewriting preserves the source pak's guid; fresh entries keep
             // whatever CustomData they were read with (writer default unused)
-            encryption_guid,
             wuwa_custom_data: 2,
         })
     }
 }
 
 impl<W: Write + Seek> PakWriter<W> {
-    fn new_inner(
-        writer: W,
-        key: super::Key,
-        version: Version,
-        mount_point: String,
-        path_hash_seed: Option<u64>,
-        allowed_compression: Vec<Compression>,
-        engine: super::Engine,
-        encryption_guid: Option<u128>,
-        wuwa_custom_data: u8,
-        encrypt_index: Option<bool>,
-    ) -> Self {
-        let mut pak = Pak::new(version, mount_point, path_hash_seed);
-        // a fresh pack encrypts its index iff a key was provided, unless
-        // overridden explicitly (rewrite flows preserve the source instead)
-        pak.encrypted_index = encrypt_index.unwrap_or(!matches!(key, super::Key::None));
-        pak.encryption_guid = encryption_guid;
-        PakWriter {
-            pak,
-            writer,
-            key,
-            allowed_compression,
-            engine,
-            encryption_guid,
-            wuwa_custom_data,
-        }
-    }
-
     pub fn into_writer(self) -> W {
         self.writer
     }
@@ -499,7 +474,13 @@ impl<W: Write + Seek> PakWriter<W> {
         partial_entry: PartialEntry<D>,
     ) -> Result<(), Error> {
         let crypt = Self::crypt(&self.key, self.engine, self.wuwa_custom_data)?;
-        let entry = partial_entry.write(&mut self.writer, self.pak.version, &mut self.pak.compression, crypt, self.wuwa_custom_data)?;
+        let entry = partial_entry.write(
+            &mut self.writer,
+            self.pak.version,
+            &mut self.pak.compression,
+            crypt,
+            self.wuwa_custom_data,
+        )?;
         self.pak.index.add_entry(path, entry);
         Ok(())
     }
@@ -532,20 +513,19 @@ impl<W: Write + Seek> PakWriter<W> {
             super::Key::None
         };
         let crypt = Self::crypt(&owned_key, self.engine, custom_data)?;
-        let entry = partial_entry.write(&mut self.writer, self.pak.version, &mut self.pak.compression, crypt, custom_data)?;
+        let entry = partial_entry.write(
+            &mut self.writer,
+            self.pak.version,
+            &mut self.pak.compression,
+            crypt,
+            custom_data,
+        )?;
         self.pak.index.add_entry(path, entry);
         Ok(())
     }
     pub fn write_index(mut self) -> Result<W, super::Error> {
         self.pak.write(&mut self.writer, &self.key, self.engine)?;
         Ok(self.writer)
-    }
-}
-
-struct Data<'d>(Box<dyn AsRef<[u8]> + Send + Sync + 'd>);
-impl AsRef<[u8]> for Data<'_> {
-    fn as_ref(&self) -> &[u8] {
-        self.0.as_ref().as_ref()
     }
 }
 
@@ -592,11 +572,16 @@ impl Pak {
             }
             reader.seek(io::SeekFrom::Start(start))?;
             #[allow(unused_mut)]
-            let mut data = reader.read_len(size.try_into().map_err(|_|Error::Other("index too large".into()))?)?;
+            let mut data = reader.read_len(
+                size.try_into()
+                    .map_err(|_| Error::Other("index too large".into()))?,
+            )?;
             // Older vrepak releases hashed the stored index instead of the padded plaintext.
             let legacy = footer.encrypted && hash(&data).0 == expected.0;
             if footer.encrypted {
-                if !data.len().is_multiple_of(16) {return Err(Error::Other("unaligned encrypted index".into()))}
+                if !data.len().is_multiple_of(16) {
+                    return Err(Error::Other("unaligned encrypted index".into()));
+                }
                 #[cfg(not(feature = "encryption"))]
                 return Err(Error::Encryption);
                 #[cfg(feature = "encryption")]
@@ -617,10 +602,18 @@ impl Pak {
 
             // Validate both secondary indexes, but only retain the directory tree.
             if index.read_u32::<LE>()? != 0 {
-                read_index(index.read_u64::<LE>()?, index.read_u64::<LE>()?, Hash(index.read_guid()?))?;
+                read_index(
+                    index.read_u64::<LE>()?,
+                    index.read_u64::<LE>()?,
+                    Hash(index.read_guid()?),
+                )?;
             }
             let full_directory_index = if index.read_u32::<LE>()? != 0 {
-                let mut fdi = io::Cursor::new(read_index(index.read_u64::<LE>()?, index.read_u64::<LE>()?, Hash(index.read_guid()?))?);
+                let mut fdi = io::Cursor::new(read_index(
+                    index.read_u64::<LE>()?,
+                    index.read_u64::<LE>()?,
+                    Hash(index.read_guid()?),
+                )?);
                 let dir_count = fdi.read_u32::<LE>()? as usize;
                 let mut directories = BTreeMap::new();
                 for _ in 0..dir_count {
@@ -661,7 +654,10 @@ impl Pak {
                             Entry::read_encoded(&mut encoded_entries, version, engine)?
                         } else {
                             let index = (-*encoded_offset) as usize - 1;
-                            non_encoded_entries.get(index).ok_or_else(||Error::Other("invalid entry reference".into()))?.clone()
+                            non_encoded_entries
+                                .get(index)
+                                .ok_or_else(|| Error::Other("invalid entry reference".into()))?
+                                .clone()
                         };
                         let path = format!(
                             "{}{}",
@@ -773,8 +769,11 @@ impl Pak {
             //     - Offset (u32)
             //     - Size (u32)
             // Use the serialized FString size (ASCII or UTF-16 including NUL).
-            let bytes_before_phi = index_writer.position() + 2 * (4 + 8 + 8 + 20)
-                + 4 + encoded_entries.len() as u64 + 4;
+            let bytes_before_phi = index_writer.position()
+                + 2 * (4 + 8 + 8 + 20)
+                + 4
+                + encoded_entries.len() as u64
+                + 4;
 
             let path_hash_index_offset = index_offset
                 + if encrypting {
@@ -921,7 +920,8 @@ fn generate_full_directory_index<W: Write>(
             fdi.entry(p).or_default();
         }
 
-        let (directory, filename) = split_path_child(path).ok_or_else(|| Error::Other("empty entry path".into()))?;
+        let (directory, filename) =
+            split_path_child(path).ok_or_else(|| Error::Other("empty entry path".into()))?;
 
         fdi.entry(directory).or_default().insert(filename, *offset);
     }
@@ -937,14 +937,6 @@ fn generate_full_directory_index<W: Write>(
     }
 
     Ok(())
-}
-
-#[cfg(feature = "encryption")]
-fn encrypt(key: aes::Aes256, bytes: &mut [u8]) {
-    use aes::cipher::BlockEncrypt;
-    for chunk in bytes.chunks_mut(16) {
-        key.encrypt_block(aes::Block::from_mut_slice(chunk))
-    }
 }
 
 #[cfg(test)]
@@ -970,16 +962,21 @@ mod test {
 
     #[test]
     fn corrupted_data_and_indexes_are_rejected() {
-        let mut w = PakBuilder::new().writer(io::Cursor::new(vec![]),Version::V11,"../../../".into(),None);
-        w.write_file("a",false,b"test").unwrap();
+        let mut w = PakBuilder::new().writer(
+            io::Cursor::new(vec![]),
+            Version::V11,
+            "../../../".into(),
+            None,
+        );
+        w.write_file("a", false, b"test").unwrap();
         let archive = w.write_index().unwrap();
         let mut reader = archive.clone();
         let pak = PakBuilder::new().reader(&mut reader).unwrap();
         reader.get_mut()[53] ^= 1;
-        assert!(pak.get("a",&mut reader).is_err());
+        assert!(pak.get("a", &mut reader).is_err());
         let start = pak.pak.index_offset.unwrap() as usize;
         let footer = archive.get_ref().len() - Version::V11.size() as usize;
-        for i in [start, footer-1] {
+        for i in [start, footer - 1] {
             let mut r = archive.clone();
             r.get_mut()[i] ^= 1;
             assert!(PakBuilder::new().reader(&mut r).is_err());
@@ -988,314 +985,333 @@ mod test {
 
     #[cfg(feature = "encryption")]
     mod encryption_tests {
-    use super::*;
-    #[cfg(feature = "compression")]
-    #[test]
-    fn compressed_layout() {
-        for engine in [crate::Engine::Stock, crate::Engine::WutheringWaves] {
-            for size in [5000, 126976, 126977, 300000] {
-                let data: Vec<u8> = (0..size).map(|x| (x % 251) as u8).collect();
-                for version in [Version::V8B, Version::V11] {
-                    if version == Version::V8B && engine != crate::Engine::Stock {continue}
-                    for method in [Compression::Zlib, Compression::Gzip, Compression::LZ4, Compression::Zstd] {
-                        for encrypted in [true, false] {
-                            let builder = || {
-                                let builder = PakBuilder::new().engine(engine).compression([method]);
-                                if encrypted {builder.key(test_key())} else {builder}
-                            };
-                            let mut w = builder().writer(io::Cursor::new(vec![]), version, "../../../Тест/".into(), Some(1));
-                            w.write_file("file", true, &data).unwrap();
-                            let mut archive = w.write_index().unwrap();
-                            let pak = builder().reader(&mut archive).unwrap();
-                            let e = &pak.pak.index.entries["file"];
-                            let blocks = e.blocks.as_ref().unwrap();
-                            assert_eq!(blocks[0].start, 57 + 16 * blocks.len() as u64);
-                            assert_eq!(pak.get("file", &mut archive).unwrap(), data);
+        use super::*;
+        #[cfg(feature = "compression")]
+        #[test]
+        fn compressed_layout() {
+            for engine in [crate::Engine::Stock, crate::Engine::WutheringWaves] {
+                for size in [5000, 126976, 126977, 300000] {
+                    let data: Vec<u8> = (0..size).map(|x| (x % 251) as u8).collect();
+                    for version in [Version::V8B, Version::V11] {
+                        if version == Version::V8B && engine != crate::Engine::Stock {
+                            continue;
+                        }
+                        for method in [
+                            Compression::Zlib,
+                            Compression::Gzip,
+                            Compression::LZ4,
+                            Compression::Zstd,
+                        ] {
+                            for encrypted in [true, false] {
+                                let builder = || {
+                                    let builder =
+                                        PakBuilder::new().engine(engine).compression([method]);
+                                    if encrypted {
+                                        builder.key(test_key())
+                                    } else {
+                                        builder
+                                    }
+                                };
+                                let mut w = builder().writer(
+                                    io::Cursor::new(vec![]),
+                                    version,
+                                    "../../../Тест/".into(),
+                                    Some(1),
+                                );
+                                w.write_file("file", true, &data).unwrap();
+                                let mut archive = w.write_index().unwrap();
+                                let pak = builder().reader(&mut archive).unwrap();
+                                let e = &pak.pak.index.entries["file"];
+                                let blocks = e.blocks.as_ref().unwrap();
+                                assert_eq!(blocks[0].start, 57 + 16 * blocks.len() as u64);
+                                assert_eq!(pak.get("file", &mut archive).unwrap(), data);
+                            }
                         }
                     }
                 }
             }
         }
-    }
 
-    fn test_key() -> aes::Aes256 {
-        use aes::cipher::KeyInit;
-        aes::Aes256::new_from_slice(&[0x42u8; 32]).unwrap()
-    }
-
-    fn write_test_pak(
-        engine: crate::Engine,
-        version: crate::Version,
-        custom_data: u8,
-        files: &[(&str, Vec<u8>)],
-    ) -> Vec<u8> {
-        let mut pak = PakBuilder::new()
-            .key(test_key())
-            .engine(engine)
-            .wuwa_custom_data(custom_data)
-            .encryption_guid(0x0123456789ABCDEF0123456789ABCDEF)
-            .writer(
-                io::Cursor::new(vec![]),
-                version,
-                "../../../".to_string(),
-                Some(0),
-            );
-        for (path, data) in files {
-            pak.write_file(path, false, data).unwrap();
+        fn test_key() -> aes::Aes256 {
+            use aes::cipher::KeyInit;
+            aes::Aes256::new_from_slice(&[0x42u8; 32]).unwrap()
         }
-        pak.write_index().unwrap().into_inner()
-    }
 
-    fn read_test_pak(engine: crate::Engine, bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
-        let mut reader = io::Cursor::new(bytes);
-        let pak = PakBuilder::new()
-            .key(test_key())
-            .engine(engine)
-            .reader(&mut reader)
-            .unwrap();
-        pak.files()
-            .into_iter()
-            .map(|f| {
-                let data = pak.get(&f, &mut reader).unwrap();
-                (f, data)
-            })
-            .collect()
-    }
-
-    #[test]
-    fn test_wuwa_v11_plaintext_roundtrip() {
-        // no key at all: isolates the WuWa index layout from crypto
-        let files = vec![("w.txt", b"plain wuwa".to_vec())];
-        let mut pak = PakBuilder::new()
-            .engine(crate::Engine::WutheringWaves)
-            .writer(
-                io::Cursor::new(vec![]),
-                crate::Version::V11,
-                "../../../".to_string(),
-                Some(0),
-            );
-        for (path, data) in &files {
-            pak.write_file(path, false, data).unwrap();
+        fn write_test_pak(
+            engine: crate::Engine,
+            version: crate::Version,
+            custom_data: u8,
+            files: &[(&str, Vec<u8>)],
+        ) -> Vec<u8> {
+            let mut pak = PakBuilder::new()
+                .key(test_key())
+                .engine(engine)
+                .wuwa_custom_data(custom_data)
+                .encryption_guid(0x0123456789ABCDEF0123456789ABCDEF)
+                .writer(
+                    io::Cursor::new(vec![]),
+                    version,
+                    "../../../".to_string(),
+                    Some(0),
+                );
+            for (path, data) in files {
+                pak.write_file(path, false, data).unwrap();
+            }
+            pak.write_index().unwrap().into_inner()
         }
-        let bytes = pak.write_index().unwrap().into_inner();
-        let mut reader = io::Cursor::new(&bytes[..]);
-        let pak = PakBuilder::new()
-            .engine(crate::Engine::WutheringWaves)
-            .reader(&mut reader)
-            .unwrap();
-        let expected: Vec<(String, Vec<u8>)> = files
-            .iter()
-            .map(|(p, d)| (p.to_string(), d.clone()))
-            .collect();
-        let back: Vec<(String, Vec<u8>)> = pak
-            .files()
-            .into_iter()
-            .map(|f| {
-                let data = pak.get(&f, &mut reader).unwrap();
-                (f, data)
-            })
-            .collect();
-        assert_eq!(back, expected);
-    }
 
-    #[test]
-    fn test_wuwa_plaintext_index_encrypted_data() {
-        // the Wuthering Waves layout from the wild: plaintext index with
-        // partially encrypted file data. Packing must NOT encrypt the index
-        // just because a key is set when explicitly disabled.
-        let payload: Vec<u8> = (0..3000u32).map(|i| (i % 251) as u8).collect();
-        let files = vec![("w.txt", payload)];
-        let mut pak = PakBuilder::new()
-            .key(test_key())
-            .engine(crate::Engine::WutheringWaves)
-            .wuwa_custom_data(2)
-            .encrypt_index(false)
-            .writer(
-                io::Cursor::new(vec![]),
-                crate::Version::V11,
-                "../../../".to_string(),
-                Some(0),
-            );
-        for (path, data) in &files {
-            pak.write_file(path, false, data).unwrap();
-        }
-        let bytes = pak.write_index().unwrap().into_inner();
-        // index parses even without a key...
-        let mut reader = io::Cursor::new(&bytes[..]);
-        let plain = PakBuilder::new()
-            .engine(crate::Engine::WutheringWaves)
-            .reader(&mut reader)
-            .unwrap();
-        assert!(!plain.encrypted_index());
-        assert_eq!(plain.files(), vec!["w.txt".to_string()]);
-        // ...and data decrypts with the key
-        let mut reader = io::Cursor::new(&bytes[..]);
-        let pak = PakBuilder::new()
-            .key(test_key())
-            .engine(crate::Engine::WutheringWaves)
-            .reader(&mut reader)
-            .unwrap();
-        assert!(!pak.encrypted_index());
-        let back: Vec<(String, Vec<u8>)> = pak
-            .files()
-            .into_iter()
-            .map(|f| {
-                let data = pak.get(&f, &mut reader).unwrap();
-                (f, data)
-            })
-            .collect();
-        let expected: Vec<(String, Vec<u8>)> = files
-            .iter()
-            .map(|(p, d)| (p.to_string(), d.clone()))
-            .collect();
-        assert_eq!(back, expected);
-    }
-
-    #[test]
-    fn test_wuwa_writer_stamps_v12() {
-        // Kuro's engine requires pak version 12 in the footer; a V11
-        // request under the WuWa engine becomes V12, while the stock
-        // engine keeps writing stock 11.
-        for (engine, requested, expected) in [
-            (
-                crate::Engine::WutheringWaves,
-                crate::Version::V11,
-                crate::Version::V12,
-            ),
-            (
-                crate::Engine::Stock,
-                crate::Version::V11,
-                crate::Version::V11,
-            ),
-        ] {
-            let mut pak = PakBuilder::new().engine(engine).writer(
-                io::Cursor::new(vec![]),
-                requested,
-                "../../../".to_string(),
-                Some(0),
-            );
-            pak.write_file("a.txt", false, b"wuwa version stamp".as_slice())
+        fn read_test_pak(engine: crate::Engine, bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
+            let mut reader = io::Cursor::new(bytes);
+            let pak = PakBuilder::new()
+                .key(test_key())
+                .engine(engine)
+                .reader(&mut reader)
                 .unwrap();
+            pak.files()
+                .into_iter()
+                .map(|f| {
+                    let data = pak.get(&f, &mut reader).unwrap();
+                    (f, data)
+                })
+                .collect()
+        }
+
+        #[test]
+        fn test_wuwa_v11_plaintext_roundtrip() {
+            // no key at all: isolates the WuWa index layout from crypto
+            let files = vec![("w.txt", b"plain wuwa".to_vec())];
+            let mut pak = PakBuilder::new()
+                .engine(crate::Engine::WutheringWaves)
+                .writer(
+                    io::Cursor::new(vec![]),
+                    crate::Version::V11,
+                    "../../../".to_string(),
+                    Some(0),
+                );
+            for (path, data) in &files {
+                pak.write_file(path, false, data).unwrap();
+            }
             let bytes = pak.write_index().unwrap().into_inner();
             let mut reader = io::Cursor::new(&bytes[..]);
-            let back = PakBuilder::new().engine(engine).reader(&mut reader).unwrap();
-            assert_eq!(back.version(), expected);
-            assert_eq!(
-                back.get("a.txt", &mut reader).unwrap(),
-                b"wuwa version stamp"
-            );
+            let pak = PakBuilder::new()
+                .engine(crate::Engine::WutheringWaves)
+                .reader(&mut reader)
+                .unwrap();
+            let expected: Vec<(String, Vec<u8>)> = files
+                .iter()
+                .map(|(p, d)| (p.to_string(), d.clone()))
+                .collect();
+            let back: Vec<(String, Vec<u8>)> = pak
+                .files()
+                .into_iter()
+                .map(|f| {
+                    let data = pak.get(&f, &mut reader).unwrap();
+                    (f, data)
+                })
+                .collect();
+            assert_eq!(back, expected);
         }
-    }
 
-    #[test]
-    fn test_encrypted_roundtrip_stock() {
-        let files = vec![
-            ("a.txt", b"hello stock world".to_vec()),
-            ("dir/b.bin", (0..5000u32).map(|i| (i % 251) as u8).collect()),
-        ];
-        let bytes = write_test_pak(crate::Engine::Stock, crate::Version::V8B, 0, &files);
-        let back = read_test_pak(crate::Engine::Stock, &bytes);
-        let expected: Vec<(String, Vec<u8>)> = files
-            .iter()
-            .map(|(p, d)| (p.to_string(), d.clone()))
-            .collect();
-        assert_eq!(back, expected);
-    }
+        #[test]
+        fn test_wuwa_plaintext_index_encrypted_data() {
+            // the Wuthering Waves layout from the wild: plaintext index with
+            // partially encrypted file data. Packing must NOT encrypt the index
+            // just because a key is set when explicitly disabled.
+            let payload: Vec<u8> = (0..3000u32).map(|i| (i % 251) as u8).collect();
+            let files = vec![("w.txt", payload)];
+            let mut pak = PakBuilder::new()
+                .key(test_key())
+                .engine(crate::Engine::WutheringWaves)
+                .wuwa_custom_data(2)
+                .encrypt_index(false)
+                .writer(
+                    io::Cursor::new(vec![]),
+                    crate::Version::V11,
+                    "../../../".to_string(),
+                    Some(0),
+                );
+            for (path, data) in &files {
+                pak.write_file(path, false, data).unwrap();
+            }
+            let bytes = pak.write_index().unwrap().into_inner();
+            // index parses even without a key...
+            let mut reader = io::Cursor::new(&bytes[..]);
+            let plain = PakBuilder::new()
+                .engine(crate::Engine::WutheringWaves)
+                .reader(&mut reader)
+                .unwrap();
+            assert!(!plain.encrypted_index());
+            assert_eq!(plain.files(), vec!["w.txt".to_string()]);
+            // ...and data decrypts with the key
+            let mut reader = io::Cursor::new(&bytes[..]);
+            let pak = PakBuilder::new()
+                .key(test_key())
+                .engine(crate::Engine::WutheringWaves)
+                .reader(&mut reader)
+                .unwrap();
+            assert!(!pak.encrypted_index());
+            let back: Vec<(String, Vec<u8>)> = pak
+                .files()
+                .into_iter()
+                .map(|f| {
+                    let data = pak.get(&f, &mut reader).unwrap();
+                    (f, data)
+                })
+                .collect();
+            let expected: Vec<(String, Vec<u8>)> = files
+                .iter()
+                .map(|(p, d)| (p.to_string(), d.clone()))
+                .collect();
+            assert_eq!(back, expected);
+        }
 
-    #[test]
-    fn test_encrypted_roundtrip_v11_empty() {
-        // no entries at all: isolates footer/index-shell crypto
-        let pak = PakBuilder::new()
-            .key(test_key())
-            .engine(crate::Engine::Stock)
-            .writer(
-                io::Cursor::new(vec![]),
+        #[test]
+        fn test_wuwa_writer_stamps_v12() {
+            // Kuro's engine requires pak version 12 in the footer; a V11
+            // request under the WuWa engine becomes V12, while the stock
+            // engine keeps writing stock 11.
+            for (engine, requested, expected) in [
+                (
+                    crate::Engine::WutheringWaves,
+                    crate::Version::V11,
+                    crate::Version::V12,
+                ),
+                (
+                    crate::Engine::Stock,
+                    crate::Version::V11,
+                    crate::Version::V11,
+                ),
+            ] {
+                let mut pak = PakBuilder::new().engine(engine).writer(
+                    io::Cursor::new(vec![]),
+                    requested,
+                    "../../../".to_string(),
+                    Some(0),
+                );
+                pak.write_file("a.txt", false, b"wuwa version stamp".as_slice())
+                    .unwrap();
+                let bytes = pak.write_index().unwrap().into_inner();
+                let mut reader = io::Cursor::new(&bytes[..]);
+                let back = PakBuilder::new()
+                    .engine(engine)
+                    .reader(&mut reader)
+                    .unwrap();
+                assert_eq!(back.version(), expected);
+                assert_eq!(
+                    back.get("a.txt", &mut reader).unwrap(),
+                    b"wuwa version stamp"
+                );
+            }
+        }
+
+        #[test]
+        fn test_encrypted_roundtrip_stock() {
+            let files = vec![
+                ("a.txt", b"hello stock world".to_vec()),
+                ("dir/b.bin", (0..5000u32).map(|i| (i % 251) as u8).collect()),
+            ];
+            let bytes = write_test_pak(crate::Engine::Stock, crate::Version::V8B, 0, &files);
+            let back = read_test_pak(crate::Engine::Stock, &bytes);
+            let expected: Vec<(String, Vec<u8>)> = files
+                .iter()
+                .map(|(p, d)| (p.to_string(), d.clone()))
+                .collect();
+            assert_eq!(back, expected);
+        }
+
+        #[test]
+        fn test_encrypted_roundtrip_v11_empty() {
+            // no entries at all: isolates footer/index-shell crypto
+            let pak = PakBuilder::new()
+                .key(test_key())
+                .engine(crate::Engine::Stock)
+                .writer(
+                    io::Cursor::new(vec![]),
+                    crate::Version::V11,
+                    "../../../".to_string(),
+                    Some(0),
+                );
+            let bytes = pak.write_index().unwrap().into_inner();
+            let mut reader = io::Cursor::new(&bytes[..]);
+            let pak = PakBuilder::new()
+                .key(test_key())
+                .engine(crate::Engine::Stock)
+                .reader(&mut reader)
+                .unwrap();
+            assert!(pak.files().is_empty());
+        }
+
+        #[test]
+        fn test_encrypted_roundtrip_stock_v11() {
+            // V11 exercises encrypted secondary index buffers (path hash +
+            // full directory index); V8B does not.
+            let files = vec![("a.txt", b"hello v11".to_vec())];
+            let mut pak = PakBuilder::new()
+                .key(test_key())
+                .engine(crate::Engine::Stock)
+                .encryption_guid(0x0123456789ABCDEF0123456789ABCDEF)
+                .writer(
+                    io::Cursor::new(vec![]),
+                    crate::Version::V11,
+                    "../../../".to_string(),
+                    Some(0),
+                );
+            for (path, data) in &files {
+                pak.write_file(path, false, data).unwrap();
+            }
+            let bytes = pak.write_index().unwrap().into_inner();
+            let mut reader = io::Cursor::new(&bytes[..]);
+            let pak = PakBuilder::new()
+                .key(test_key())
+                .engine(crate::Engine::Stock)
+                .reader(&mut reader)
+                .unwrap();
+            let expected: Vec<(String, Vec<u8>)> = files
+                .iter()
+                .map(|(p, d)| (p.to_string(), d.clone()))
+                .collect();
+            let back: Vec<(String, Vec<u8>)> = pak
+                .files()
+                .into_iter()
+                .map(|f| {
+                    let data = pak.get(&f, &mut reader).unwrap();
+                    (f, data)
+                })
+                .collect();
+            assert_eq!(back, expected);
+        }
+
+        #[test]
+        fn test_encrypted_roundtrip_wuwa_partial() {
+            // bigger than the 0x800 CustomData-2 prefix: proves only the prefix
+            // is encrypted (stock full-decrypt of the same bytes must NOT match).
+            let payload: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
+            let files = vec![("w.txt", payload)];
+            // V11: CustomData survives in encoded index records (plain-struct
+            // entries of older versions cannot carry it).
+            let bytes = write_test_pak(
+                crate::Engine::WutheringWaves,
                 crate::Version::V11,
-                "../../../".to_string(),
-                Some(0),
+                2,
+                &files,
             );
-        let bytes = pak.write_index().unwrap().into_inner();
-        let mut reader = io::Cursor::new(&bytes[..]);
-        let pak = PakBuilder::new()
-            .key(test_key())
-            .engine(crate::Engine::Stock)
-            .reader(&mut reader)
-            .unwrap();
-        assert!(pak.files().is_empty());
-    }
-
-    #[test]
-    fn test_encrypted_roundtrip_stock_v11() {
-        // V11 exercises encrypted secondary index buffers (path hash +
-        // full directory index); V8B does not.
-        let files = vec![("a.txt", b"hello v11".to_vec())];
-        let mut pak = PakBuilder::new()
-            .key(test_key())
-            .engine(crate::Engine::Stock)
-            .encryption_guid(0x0123456789ABCDEF0123456789ABCDEF)
-            .writer(
-                io::Cursor::new(vec![]),
-                crate::Version::V11,
-                "../../../".to_string(),
-                Some(0),
-            );
-        for (path, data) in &files {
-            pak.write_file(path, false, data).unwrap();
-        }
-        let bytes = pak.write_index().unwrap().into_inner();
-        let mut reader = io::Cursor::new(&bytes[..]);
-        let pak = PakBuilder::new()
-            .key(test_key())
-            .engine(crate::Engine::Stock)
-            .reader(&mut reader)
-            .unwrap();
-        let expected: Vec<(String, Vec<u8>)> = files
-            .iter()
-            .map(|(p, d)| (p.to_string(), d.clone()))
-            .collect();
-        let back: Vec<(String, Vec<u8>)> = pak
-            .files()
-            .into_iter()
-            .map(|f| {
-                let data = pak.get(&f, &mut reader).unwrap();
-                (f, data)
-            })
-            .collect();
-        assert_eq!(back, expected);
-    }
-
-    #[test]
-    fn test_encrypted_roundtrip_wuwa_partial() {
-        // bigger than the 0x800 CustomData-2 prefix: proves only the prefix
-        // is encrypted (stock full-decrypt of the same bytes must NOT match).
-        let payload: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
-        let files = vec![("w.txt", payload)];
-        // V11: CustomData survives in encoded index records (plain-struct
-        // entries of older versions cannot carry it).
-        let bytes = write_test_pak(
-            crate::Engine::WutheringWaves,
-            crate::Version::V11,
-            2,
-            &files,
-        );
-        let back = read_test_pak(crate::Engine::WutheringWaves, &bytes);
-        let expected: Vec<(String, Vec<u8>)> = files
-            .iter()
-            .map(|(p, d)| (p.to_string(), d.clone()))
-            .collect();
-        assert_eq!(back, expected);
-        // stock full-decrypt of WuWa partial data must differ (or fail to read at all)
-        let mut reader = io::Cursor::new(&bytes[..]);
-        let stock_data = PakBuilder::new()
-            .key(test_key())
-            .engine(crate::Engine::Stock)
-            .reader(&mut reader)
-            .ok()
-            .and_then(|pak| pak.get("w.txt", &mut reader).ok());
-        if let Some(data) = stock_data {
-            assert_ne!(data, files[0].1);
+            let back = read_test_pak(crate::Engine::WutheringWaves, &bytes);
+            let expected: Vec<(String, Vec<u8>)> = files
+                .iter()
+                .map(|(p, d)| (p.to_string(), d.clone()))
+                .collect();
+            assert_eq!(back, expected);
+            // stock full-decrypt of WuWa partial data must differ (or fail to read at all)
+            let mut reader = io::Cursor::new(&bytes[..]);
+            let stock_data = PakBuilder::new()
+                .key(test_key())
+                .engine(crate::Engine::Stock)
+                .reader(&mut reader)
+                .ok()
+                .and_then(|pak| pak.get("w.txt", &mut reader).ok());
+            if let Some(data) = stock_data {
+                assert_ne!(data, files[0].1);
+            }
         }
     }
-}
-
 }

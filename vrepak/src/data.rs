@@ -1,8 +1,8 @@
 use std::io::Write;
 
 use crate::{
-    entry::{Block, Entry, WriteCrypt},
     Compression, Error, Hash, Version, VersionMajor,
+    entry::{Block, Entry, WriteCrypt},
 };
 
 type Result<T, E = Error> = std::result::Result<T, E>;
@@ -16,7 +16,6 @@ pub struct PartialEntry<D: AsRef<[u8]>> {
     hash: Hash,
 }
 pub(crate) struct PartialBlock {
-    uncompressed_size: usize,
     data: Vec<u8>,
 }
 pub(crate) enum PartialEntryData<D> {
@@ -121,19 +120,34 @@ impl<D: AsRef<[u8]>> PartialEntry<D> {
         })
     }
     pub(crate) fn write<W: Write + std::io::Seek>(
-        #[allow(unused_mut)] mut self, writer: &mut W, version: Version, slots: &mut Vec<Option<Compression>>,
-        crypt: Option<WriteCrypt>, custom_data: u8,
+        #[allow(unused_mut)] mut self,
+        writer: &mut W,
+        version: Version,
+        slots: &mut Vec<Option<Compression>>,
+        crypt: Option<WriteCrypt>,
+        custom_data: u8,
     ) -> Result<Entry> {
         if crypt.is_some_and(|c| c.partial_limit.is_some()) && version < Version::V11 {
-            return Err(Error::Other("WuWa encrypted entries require V11 or V12".into()));
+            return Err(Error::Other(
+                "WuWa encrypted entries require V11 or V12".into(),
+            ));
         }
         let mut entry = self.build_entry(version, slots, writer.stream_position()?)?;
         entry.custom_data = custom_data;
-        if version >= Version::V10 && entry.blocks.as_ref().is_some_and(|b| b.len() > u16::MAX as usize) {
-            return Err(Error::Other("too many compression blocks for encoded entry".into()));
+        if version >= Version::V10
+            && entry
+                .blocks
+                .as_ref()
+                .is_some_and(|b| b.len() > u16::MAX as usize)
+        {
+            return Err(Error::Other(
+                "too many compression blocks for encoded entry".into(),
+            ));
         }
         if version < Version::V3 && (crypt.is_some() || entry.compression_slot.is_some()) {
-            return Err(Error::Other("compression and encryption require V3 or newer".into()));
+            return Err(Error::Other(
+                "compression and encryption require V3 or newer".into(),
+            ));
         }
         // The index keeps the logical block lengths. The next block starts
         // after padding, and the stored size includes all compressed padding.
@@ -143,12 +157,14 @@ impl<D: AsRef<[u8]>> PartialEntry<D> {
         if let Some(c) = crypt {
             use aes::cipher::BlockEncrypt;
             use sha1::{Digest, Sha1};
-            let crate::Key::Some(key) = c.key else { return Err(Error::Encrypted) };
+            let crate::Key::Some(key) = c.key else {
+                return Err(Error::Encrypted);
+            };
             let mut remaining = c.partial_limit.unwrap_or(u64::MAX);
             let mut encode = |bytes: &mut Vec<u8>| {
                 crate::entry::pad16(bytes);
                 let count = remaining.min(bytes.len() as u64) as usize;
-                for block in bytes[..count].chunks_exact_mut(16) {
+                for block in bytes[..count].as_chunks_mut::<16>().0 {
                     key.encrypt_block(aes::Block::from_mut_slice(block));
                 }
                 remaining -= count as u64;
@@ -162,7 +178,10 @@ impl<D: AsRef<[u8]>> PartialEntry<D> {
                     encrypted_slice = Some(bytes);
                 }
                 PartialEntryData::Blocks(chunks) => {
-                    let blocks = entry.blocks.as_mut().ok_or_else(|| Error::Other("missing compression blocks".into()))?;
+                    let blocks = entry
+                        .blocks
+                        .as_mut()
+                        .ok_or_else(|| Error::Other("missing compression blocks".into()))?;
                     let base = blocks[0].start;
                     let mut pos = base;
                     for (block, chunk) in blocks.iter_mut().zip(chunks) {
@@ -180,9 +199,13 @@ impl<D: AsRef<[u8]>> PartialEntry<D> {
         }
         entry.write(writer, version, crate::entry::EntryLocation::Data)?;
         match &self.data {
-            PartialEntryData::Slice(data) => writer.write_all(encrypted_slice.as_deref().unwrap_or(data.as_ref()))?,
+            PartialEntryData::Slice(data) => {
+                writer.write_all(encrypted_slice.as_deref().unwrap_or(data.as_ref()))?
+            }
             PartialEntryData::Blocks(blocks) => {
-                for block in blocks { writer.write_all(&block.data)?; }
+                for block in blocks {
+                    writer.write_all(&block.data)?;
+                }
             }
         }
         Ok(entry)
@@ -211,9 +234,7 @@ where
 
     let (data, compressed_size) = match compression {
         #[cfg(not(feature = "compression"))]
-        Some(_) => {
-            return Err(Error::Compression)
-        }
+        Some(_) => return Err(Error::Compression),
         #[cfg(feature = "compression")]
         Some(compression) => {
             // https://github.com/EpicGames/UnrealEngine/commit/3aad0ff7976be1073005dca2c1282af548b45d89
@@ -225,10 +246,7 @@ where
                 let data = compress(compression, chunk)?;
                 compressed_size += data.len() as u64;
                 hasher.update(&data);
-                blocks.push(PartialBlock {
-                    uncompressed_size: chunk.len(),
-                    data,
-                })
+                blocks.push(PartialBlock { data })
             }
 
             (PartialEntryData::Blocks(blocks), compressed_size)
