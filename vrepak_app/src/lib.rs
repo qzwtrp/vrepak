@@ -254,7 +254,8 @@ pub fn pack(
         let entries = batch
             .par_iter()
             .map(|(path, method, key, custom)| {
-                let entry = vrepak::EntryBuilder::for_compression(*method)
+                let entry = pak
+                    .entry_builder_for(*method)
                     .build_entry(true, fs::read(root.join(path))?)?;
                 Ok((*path, entry, *key, *custom))
             })

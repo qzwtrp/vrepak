@@ -1,7 +1,7 @@
 use std::io::Write;
 
 use crate::{
-    Compression, Error, Hash, Version, VersionMajor,
+    Compression, Engine, Error, Hash, Version, VersionMajor,
     entry::{Block, Entry, WriteCrypt},
 };
 
@@ -213,6 +213,7 @@ impl<D: AsRef<[u8]>> PartialEntry<D> {
 }
 
 pub(crate) fn build_partial_entry<D>(
+    #[cfg_attr(not(feature = "compression"), allow(unused))] engine: Engine,
     allowed_compression: &[Compression],
     data: D,
 ) -> Result<PartialEntry<D>>
@@ -237,13 +238,16 @@ where
         Some(_) => return Err(Error::Compression),
         #[cfg(feature = "compression")]
         Some(compression) => {
-            // https://github.com/EpicGames/UnrealEngine/commit/3aad0ff7976be1073005dca2c1282af548b45d89
-            // Block size must fit into flags field or it may cause unreadable paks for earlier Unreal Engine versions
-            compression_block_size = 0x3e << 11; // max possible block size
+            compression_block_size = match engine {
+                // Keep the stock block size representable in the six-bit index field.
+                Engine::Stock => 0x3e << 11,
+                // WuWa records the actual block length for short files.
+                Engine::WutheringWaves => uncompressed_size.min(64 * 1024) as u32,
+            };
             let mut compressed_size = 0;
             let mut blocks = vec![];
             for chunk in data.as_ref().chunks(compression_block_size as usize) {
-                let data = compress(compression, chunk)?;
+                let data = compress(engine, compression, chunk)?;
                 compressed_size += data.len() as u64;
                 hasher.update(&data);
                 blocks.push(PartialBlock { data })
@@ -269,7 +273,11 @@ where
 }
 
 #[cfg(feature = "compression")]
-fn compress(compression: Compression, data: &[u8]) -> Result<Vec<u8>> {
+fn compress(
+    #[cfg_attr(not(feature = "oodle"), allow(unused))] engine: Engine,
+    compression: Compression,
+    data: &[u8],
+) -> Result<Vec<u8>> {
     use std::io::Write;
 
     let compressed = match compression {
@@ -292,11 +300,12 @@ fn compress(compression: Compression, data: &[u8]) -> Result<Vec<u8>> {
             return Err(super::Error::Oodle);
             #[cfg(feature = "oodle")]
             {
-                oodle_loader::oodle()?.compress(
-                    data.as_ref(),
-                    oodle_loader::Compressor::Mermaid,
-                    oodle_loader::CompressionLevel::Normal,
-                )?
+                use oodle_loader::{CompressionLevel, Compressor};
+                let (codec, level) = match engine {
+                    Engine::Stock => (Compressor::Mermaid, CompressionLevel::Normal),
+                    Engine::WutheringWaves => (Compressor::Kraken, CompressionLevel::Optimal4),
+                };
+                oodle_loader::oodle()?.compress(data, codec, level)?
             }
         }
     };

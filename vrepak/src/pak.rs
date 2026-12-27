@@ -219,7 +219,12 @@ fn decrypt(key: &super::Key, bytes: &mut [u8]) -> Result<(), super::Error> {
     }
 }
 
-fn prepare_index(buf: &mut Vec<u8>, key: &super::Key, encrypted: bool) -> Result<Hash, Error> {
+fn prepare_index(
+    #[cfg_attr(not(feature = "encryption"), allow(unused))] engine: crate::Engine,
+    buf: &mut Vec<u8>,
+    key: &super::Key,
+    encrypted: bool,
+) -> Result<Hash, Error> {
     if !encrypted {
         return Ok(hash(buf));
     }
@@ -234,7 +239,15 @@ fn prepare_index(buf: &mut Vec<u8>, key: &super::Key, encrypted: bool) -> Result
         let super::Key::Some(key) = key else {
             return Err(Error::Encrypted);
         };
-        crate::entry::pad16(buf);
+        if engine == crate::Engine::WutheringWaves {
+            // Each index repeats its own prefix up to the AES boundary.
+            let len = buf.len();
+            for i in len..len.next_multiple_of(16) {
+                buf.push(buf[i % len]);
+            }
+        } else {
+            crate::entry::pad16(buf);
+        }
         let digest = hash(buf);
         for block in buf.as_chunks_mut::<16>().0 {
             key.encrypt_block(aes::Block::from_mut_slice(block));
@@ -441,6 +454,7 @@ impl<W: Write + Seek> PakWriter<W> {
                 &mut self.writer,
                 self.pak.version,
                 &mut self.pak.compression,
+                self.engine,
                 if allow_compress {
                     &self.allowed_compression
                 } else {
@@ -456,6 +470,7 @@ impl<W: Write + Seek> PakWriter<W> {
 
     pub fn entry_builder(&self) -> EntryBuilder {
         EntryBuilder {
+            engine: self.engine,
             allowed_compression: self.allowed_compression.clone(),
         }
     }
@@ -464,6 +479,7 @@ impl<W: Write + Seek> PakWriter<W> {
     /// manifest settings on pack. `None` means store uncompressed.
     pub fn entry_builder_for(&self, compression: Option<Compression>) -> EntryBuilder {
         EntryBuilder {
+            engine: self.engine,
             allowed_compression: compression.into_iter().collect(),
         }
     }
@@ -531,6 +547,7 @@ impl<W: Write + Seek> PakWriter<W> {
 
 #[derive(Clone)]
 pub struct EntryBuilder {
+    engine: crate::Engine,
     allowed_compression: Vec<Compression>,
 }
 impl EntryBuilder {
@@ -538,6 +555,7 @@ impl EntryBuilder {
     /// manifest settings on pack.
     pub fn for_compression(compression: Option<Compression>) -> Self {
         EntryBuilder {
+            engine: crate::Engine::Stock,
             allowed_compression: compression.into_iter().collect(),
         }
     }
@@ -552,7 +570,7 @@ impl EntryBuilder {
         } else {
             &[]
         };
-        build_partial_entry(compression, data)
+        build_partial_entry(self.engine, compression, data)
     }
 }
 
@@ -793,7 +811,7 @@ impl Pak {
                 &offsets,
             )?;
 
-            let phi_hash = prepare_index(&mut phi_buf, key, encrypting)?;
+            let phi_hash = prepare_index(engine, &mut phi_buf, key, encrypting)?;
 
             let full_directory_index_offset = path_hash_index_offset + phi_buf.len() as u64;
 
@@ -801,7 +819,7 @@ impl Pak {
             let mut fdi_writer = io::Cursor::new(&mut fdi_buf);
             generate_full_directory_index(&mut fdi_writer, &self.index.entries, &offsets)?;
 
-            let fdi_hash = prepare_index(&mut fdi_buf, key, encrypting)?;
+            let fdi_hash = prepare_index(engine, &mut fdi_buf, key, encrypting)?;
 
             index_writer.write_u32::<LE>(1)?; // we have path hash index
             index_writer.write_u64::<LE>(path_hash_index_offset)?;
@@ -821,7 +839,7 @@ impl Pak {
             Some((phi_buf, fdi_buf))
         };
 
-        let index_hash = prepare_index(&mut index_buf, key, encrypting)?;
+        let index_hash = prepare_index(engine, &mut index_buf, key, encrypting)?;
 
         writer.write_all(&index_buf)?;
 
@@ -986,11 +1004,34 @@ mod test {
     #[cfg(feature = "encryption")]
     mod encryption_tests {
         use super::*;
+        #[test]
+        fn encrypted_index_padding_matches_profile() {
+            let key = crate::Key::Some(test_key());
+            for len in [0, 4, 16, 20, 40, 164] {
+                let input: Vec<u8> = (1..=len).collect();
+                for engine in [crate::Engine::Stock, crate::Engine::WutheringWaves] {
+                    let mut bytes = input.clone();
+                    let digest = prepare_index(engine, &mut bytes, &key, true).unwrap();
+                    decrypt(&key, &mut bytes).unwrap();
+                    let mut expected = input.clone();
+                    let size = input.len().next_multiple_of(16);
+                    match engine {
+                        crate::Engine::Stock => expected.resize(size, 0),
+                        crate::Engine::WutheringWaves => {
+                            expected.extend(input.iter().copied().cycle().take(size - input.len()))
+                        }
+                    }
+                    assert_eq!(bytes, expected);
+                    assert_eq!(digest.0, hash(&expected).0);
+                }
+            }
+        }
+
         #[cfg(feature = "compression")]
         #[test]
         fn compressed_layout() {
             for engine in [crate::Engine::Stock, crate::Engine::WutheringWaves] {
-                for size in [5000, 126976, 126977, 300000] {
+                for size in [1134, 65536, 65537, 126976, 126977, 300000] {
                     let data: Vec<u8> = (0..size).map(|x| (x % 251) as u8).collect();
                     for version in [Version::V8B, Version::V11] {
                         if version == Version::V8B && engine != crate::Engine::Stock {
@@ -1024,6 +1065,19 @@ mod test {
                                 let e = &pak.pak.index.entries["file"];
                                 let blocks = e.blocks.as_ref().unwrap();
                                 assert_eq!(blocks[0].start, 57 + 16 * blocks.len() as u64);
+                                if engine == crate::Engine::WutheringWaves {
+                                    let header =
+                                        Entry::read(&mut &archive.get_ref()[..], Version::V12)
+                                            .unwrap();
+                                    assert_eq!(header.compression_block_size, size.min(65536));
+                                    assert_eq!(blocks.len(), data.len().div_ceil(65536));
+                                    assert_eq!(
+                                        e.compression_block_size,
+                                        if size <= 65536 { 0 } else { 65536 }
+                                    );
+                                } else {
+                                    assert_eq!(e.compression_block_size, 126976);
+                                }
                                 assert_eq!(pak.get("file", &mut archive).unwrap(), data);
                             }
                         }

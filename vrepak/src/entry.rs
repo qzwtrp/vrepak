@@ -171,11 +171,12 @@ impl Entry {
         writer: &mut W,
         version: Version,
         compression_slots: &mut Vec<Option<Compression>>,
+        engine: crate::Engine,
         allowed_compression: &[Compression],
         data: &[u8],
         crypt: Option<WriteCrypt>,
     ) -> Result<Self, Error> {
-        let partial_entry = build_partial_entry(allowed_compression, data)?;
+        let partial_entry = build_partial_entry(engine, allowed_compression, data)?;
         partial_entry.write(
             writer,
             version,
@@ -376,7 +377,11 @@ impl Entry {
             (self.offset, self.uncompressed)
         };
         let mut compression_block_size = (self.compression_block_size >> 11) & 0x3f;
-        if (compression_block_size << 11) != self.compression_block_size {
+        // A single WuWa block is sized by the file length. The data header
+        // still contains the exact length, but the index stores zero.
+        if wuwa && self.blocks.as_ref().is_some_and(|blocks| blocks.len() == 1) {
+            compression_block_size = 0;
+        } else if (compression_block_size << 11) != self.compression_block_size {
             compression_block_size = 0x3f;
         }
         let bad_blocks = || Error::Other("invalid compression blocks in index".into());
