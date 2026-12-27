@@ -238,7 +238,11 @@ impl Entry {
         writer.write_u64::<LE>(self.uncompressed)?;
         let compression = self.compression_slot.map_or(0, |n| n + 1);
         match compression_index_size(version) {
-            CompressionIndexSize::U8 => writer.write_u8(compression.try_into().unwrap())?,
+            CompressionIndexSize::U8 => writer.write_u8(
+                compression
+                    .try_into()
+                    .map_err(|_| Error::Other("invalid compression index".into()))?,
+            )?,
             CompressionIndexSize::U32 => writer.write_u32::<LE>(compression)?,
         }
 
@@ -248,7 +252,7 @@ impl Entry {
         if let Some(hash) = self.hash {
             writer.write_all(&hash.0)?;
         } else {
-            panic!("hash missing");
+            return Err(Error::Other("missing file hash".into()));
         }
         if version.version_major() >= VersionMajor::CompressionEncryption {
             if let Some(blocks) = &self.blocks {
@@ -375,19 +379,20 @@ impl Entry {
         if (compression_block_size << 11) != self.compression_block_size {
             compression_block_size = 0x3f;
         }
-        let compression_blocks_count = if self.compression_slot.is_some() {
-            self.blocks.as_ref().unwrap().len() as u32
+        let bad_blocks = || Error::Other("invalid compression blocks in index".into());
+        let blocks = if self.compression_slot.is_some() {
+            self.blocks
+                .as_deref()
+                .filter(|b| !b.is_empty())
+                .ok_or_else(bad_blocks)?
         } else {
-            0
+            &[]
         };
+        let compression_blocks_count =
+            u16::try_from(blocks.len()).map_err(|_| bad_blocks())? as u32;
         let is_size_32_bit_safe = self.compressed <= u32::MAX as u64;
         let is_uncompressed_size_32_bit_safe = uncompressed <= u32::MAX as u64;
         let is_offset_32_bit_safe = offset <= u32::MAX as u64;
-
-        assert!(
-            compression_blocks_count < 0x10_000,
-            "compression blocks count fits in 16 bits"
-        );
 
         let flags = (compression_block_size)
             | (compression_blocks_count << 6)
@@ -427,12 +432,10 @@ impl Entry {
                 writer.write_u64::<LE>(self.compressed)?;
             }
 
-            assert!(self.blocks.is_some());
-            let blocks = self.blocks.as_ref().unwrap();
             if blocks.len() > 1 || self.is_encrypted() {
                 for b in blocks {
-                    let block_size = b.end - b.start;
-                    writer.write_u32::<LE>(block_size.try_into().unwrap())?;
+                    let block_size = b.end.checked_sub(b.start).ok_or_else(bad_blocks)?;
+                    writer.write_u32::<LE>(block_size.try_into().map_err(|_| bad_blocks())?)?;
                 }
             }
         }

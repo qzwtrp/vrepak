@@ -351,7 +351,7 @@ fn run() -> Result<(), vrepak::Error> {
         }
         Action::Pack(action) => pack(
             explicit_key,
-            endpoint_cache.as_ref().map(|c| c.resolved.main_key),
+            endpoint_cache.map(|c| c.resolved),
             args.engine,
             action,
         ),
@@ -737,7 +737,7 @@ fn unpack_with_keys(
 
 fn pack(
     aes_key: Option<KeyBytes>,
-    endpoint: Option<[u8; 32]>,
+    endpoint: Option<vrepak_endpoint::ResolvedKeys>,
     engine: Option<vrepak::Engine>,
     args: ActionPack,
 ) -> Result<(), vrepak::Error> {

@@ -80,7 +80,7 @@ pub struct PackOptions {
     pub version: Option<Version>,
     pub compression: Option<Compression>,
     pub explicit: Option<Key>,
-    pub endpoint: Option<Key>,
+    pub endpoint: Option<vrepak_endpoint::ResolvedKeys>,
     pub guid: Option<u128>,
     pub custom: Option<u8>,
     pub encrypt_index: Option<bool>,
@@ -147,6 +147,10 @@ pub fn pack(
             .map(|g| g.0)
             .unwrap_or(0),
     };
+    let endpoint = opts
+        .endpoint
+        .as_ref()
+        .map(|keys| keys.key_for_guid((version >= Version::V7).then_some(guid)));
     let files: BTreeMap<_, _> = m
         .into_iter()
         .flat_map(|m| &m.files)
@@ -189,7 +193,7 @@ pub fn pack(
             .unwrap_or(2);
         let encrypt = meta
             .map(|f| f.encrypted)
-            .unwrap_or(opts.explicit.is_some() || opts.endpoint.is_some());
+            .unwrap_or(opts.explicit.is_some() || endpoint.is_some());
         let key = if encrypt {
             let key = match opts.explicit {
                 Some(k) => k,
@@ -197,7 +201,7 @@ pub fn pack(
                     .and_then(|f| f.key.as_deref())
                     .map(parse_key)
                     .transpose()?
-                    .or(opts.endpoint)
+                    .or(endpoint)
                     .ok_or_else(|| invalid(format!("no key for encrypted file {path}")))?,
             };
             if data_key.is_some_and(|k| k != key) {
@@ -215,7 +219,7 @@ pub fn pack(
     let encrypted = opts
         .encrypt_index
         .or_else(|| m.map(|m| m.index_encrypted))
-        .unwrap_or(opts.explicit.is_some() || opts.endpoint.is_some());
+        .unwrap_or(opts.explicit.is_some() || endpoint.is_some());
     let mut builder = PakBuilder::new().engine(engine).encrypt_index(encrypted);
     if encrypted {
         let key = match opts.explicit {
@@ -225,7 +229,7 @@ pub fn pack(
                 .map(parse_key)
                 .transpose()?
                 .or(data_key)
-                .or(opts.endpoint)
+                .or(endpoint)
                 .ok_or_else(|| invalid("no key for encrypted index"))?,
         };
         if data_key.is_some_and(|k| k != key) {
@@ -342,6 +346,7 @@ pub fn unpack(
     fs::create_dir_all(output)?;
     let root = output.canonicalize()?;
     let manifest_path = check_destination(&root, Path::new(MANIFEST_FILENAME), true)?;
+    let source_file = input.canonicalize()?;
     let existing = PakManifest::load_if_present(&root)?;
     let mount = Path::new(pak.mount_point());
     let mut selected = Vec::new();
@@ -365,7 +370,12 @@ pub fn unpack(
                 "reserved or duplicate output path: {name}"
             )));
         }
-        check_destination(&root, rel, opts.force)?;
+        let dest = check_destination(&root, rel, opts.force)?;
+        if opts.force && dest.exists() && dest.canonicalize()? == source_file {
+            return Err(invalid(
+                "cannot overwrite the source archive during extraction",
+            ));
+        }
         selected.push((path, name));
     }
     for name in &names {
@@ -442,6 +452,45 @@ pub fn unpack(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packing_uses_the_key_matching_the_output_guid() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("src");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("test"), b"data").unwrap();
+        let output = d.path().join("output.pak");
+        let keys = vrepak_endpoint::ResolvedKeys {
+            main_key: [11; 32],
+            main_key_str: String::new(),
+            dynamic_keys: vec![vrepak_endpoint::DynamicKey {
+                guid: 42,
+                guid_str: format!("{:032X}", 42),
+                key: [12; 32],
+                key_str: String::new(),
+                name: None,
+            }],
+        };
+        pack(
+            &src,
+            &output,
+            "../../../",
+            PackOptions {
+                endpoint: Some(keys),
+                guid: Some(42),
+                ..Default::default()
+            },
+            |_| {},
+        )
+        .unwrap();
+        let mut f = File::open(output).unwrap();
+        let pak = PakBuilder::new()
+            .key(aes::Aes256::new_from_slice(&[12; 32]).unwrap())
+            .reader(&mut f)
+            .unwrap();
+        assert_eq!(pak.encryption_guid(), Some(42));
+        assert_eq!(pak.get("test", &mut f).unwrap(), b"data");
+    }
 
     #[test]
     fn trailing_separator_and_dots() {

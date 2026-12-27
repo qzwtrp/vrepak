@@ -207,6 +207,7 @@ fn pak_unpack_with_key(
     engine: vrepak::Engine,
     key_hex: Option<String>,
     key_source: Option<String>,
+    force: bool,
 ) -> Result<String, String> {
     let mut builder = vrepak::PakBuilder::new().engine(engine);
     if let Some(k) = key {
@@ -221,7 +222,7 @@ fn pak_unpack_with_key(
         vrepak_app::UnpackOptions {
             prefix: std::path::Path::new("../../../"),
             engine,
-            force: false,
+            force,
             saved_key: key_hex.zip(key_source),
         },
         |_| true,
@@ -358,6 +359,7 @@ struct GuiApp {
     pack_mount: String,
     pack_version: Option<vrepak::Version>,
     store_keys: bool,
+    overwrite: bool,
     pack_compression: Option<vrepak::Compression>,
     pack_guid: String,
     pack_custom_data: String,
@@ -390,6 +392,7 @@ impl GuiApp {
             pack_mount: "../../../".to_string(),
             pack_version: None,
             store_keys: false,
+            overwrite: false,
             pack_compression: None,
             pack_guid: String::new(),
             pack_custom_data: String::new(),
@@ -579,6 +582,7 @@ impl GuiApp {
         let aes = (!self.aes_key.trim().is_empty()).then(|| self.aes_key.clone());
         let engine = self.engine.unwrap_or_default();
         let store = self.store_keys;
+        let overwrite = self.overwrite;
         self.set_status("Unpacking…", StatusKind::Info);
         self.spawn_job(move || {
             let result = resolve_key_for_pak(&path, aes, ep, ex).and_then(|(key, source, hex)| {
@@ -589,6 +593,7 @@ impl GuiApp {
                     engine,
                     hex.filter(|_| store),
                     Some(source.describe()),
+                    overwrite,
                 )
                 .map(|msg| format!("{msg} [key: {}]", source.describe()))
             });
@@ -747,6 +752,7 @@ impl GuiApp {
                 self.on_read(true);
             }
             ui.checkbox(&mut self.store_keys, "Store plaintext keys in manifest");
+            ui.checkbox(&mut self.overwrite, "Overwrite existing files");
             if ui.button("Unpack").clicked() {
                 self.on_unpack();
             }
@@ -840,7 +846,7 @@ impl GuiApp {
             if ui.button("Pack").clicked() {
                 self.on_pack();
             }
-            ui.label("Key: explicit AES field, else endpoint main key. Engine: top bar.");
+            ui.label("Keys from the AES field, manifest or endpoint. Choose the engine above.");
         });
         let rows = Self::fill_rows(ui);
         ui.add(
@@ -914,11 +920,11 @@ impl GuiApp {
         let engine = self.engine;
         self.set_status("Packing…", StatusKind::Info);
         self.spawn_job(move || {
-            let endpoint_bytes = if explicit_bytes.is_some() {
+            let endpoint = if explicit_bytes.is_some() {
                 None
             } else {
                 match fetch_keys(ep, ex) {
-                    Ok(keys) => keys.map(|k| k.main_key),
+                    Ok(keys) => keys,
                     Err(text) => {
                         return JobResult::Pack {
                             status: format!("Endpoint failed: {text}"),
@@ -937,7 +943,7 @@ impl GuiApp {
                     version,
                     compression,
                     explicit: explicit_bytes,
-                    endpoint: endpoint_bytes,
+                    endpoint,
                     guid,
                     custom: custom_data,
                     ..Default::default()
