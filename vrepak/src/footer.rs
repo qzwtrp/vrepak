@@ -24,7 +24,15 @@ pub struct Footer {
 impl Footer {
     pub fn read<R: std::io::Read>(reader: &mut R, version: Version) -> Result<Self, super::Error> {
         let encryption_uuid = (version.version_major() >= VersionMajor::EncryptionKeyGuid)
-            .then_try(|| reader.read_u128::<LE>())?;
+            .then_try(|| -> std::io::Result<u128> {
+                // Unreal serializes FGuid as four little-endian u32 fields.
+                // The textual GUID keeps their original A, B, C, D order.
+                let mut guid = 0;
+                for _ in 0..4 {
+                    guid = (guid << 32) | u128::from(reader.read_u32::<LE>()?);
+                }
+                Ok(guid)
+            })?;
         let encrypted =
             version.version_major() >= VersionMajor::IndexEncryption && reader.read_bool()?;
         let magic = reader.read_u32::<LE>()?;
@@ -85,7 +93,10 @@ impl Footer {
 
     pub fn write<W: std::io::Write>(&self, writer: &mut W) -> Result<(), super::Error> {
         if self.version_major >= VersionMajor::EncryptionKeyGuid {
-            writer.write_u128::<LE>(self.encryption_uuid.unwrap_or(0))?;
+            let guid = self.encryption_uuid.unwrap_or(0);
+            for shift in [96, 64, 32, 0] {
+                writer.write_u32::<LE>((guid >> shift) as u32)?;
+            }
         }
         if self.version_major >= VersionMajor::IndexEncryption {
             writer.write_bool(self.encrypted)?;
@@ -114,5 +125,35 @@ impl Footer {
             writer.write_all(&name)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{PakBuilder, PakReader, Version};
+    use std::io::Cursor;
+
+    #[test]
+    fn unreal_guid_preserves_field_order() {
+        let guid = 0x00112233_44556677_8899AABB_CCDDEEFF;
+        let mut bytes = PakBuilder::new()
+            .encryption_guid(guid)
+            .writer(
+                Cursor::new(Vec::new()),
+                Version::V12,
+                "../../../".into(),
+                None,
+            )
+            .write_index()
+            .unwrap();
+        let start = bytes.get_ref().len() - Version::V12.size() as usize;
+        assert_eq!(
+            &bytes.get_ref()[start..start + 16],
+            &[
+                0x33, 0x22, 0x11, 0, 0x77, 0x66, 0x55, 0x44, 0xbb, 0xaa, 0x99, 0x88, 0xff, 0xee,
+                0xdd, 0xcc
+            ]
+        );
+        assert_eq!(PakReader::peek_encryption_guid(&mut bytes), Some(guid));
     }
 }
