@@ -51,7 +51,7 @@ mod/assets/AssetA.uexp
 $ vrepak pack -v mod
 packing assets/AssetA.uasset
 packing assets/AssetA.uexp
-Packed 4 files to mod.pak
+Packed 2 files to mod.pak
 
 $ vrepak list mod.pak
 assets/AssetA.uasset
@@ -63,6 +63,18 @@ assets/AssetA.uexp
 $ vrepak --aes-key 0x12345678 unpack MyEncryptedGame.pak
 Unpacked 12345 files to MyEncryptedGame from MyEncryptedGame.pak
 ```
+
+Existing payload files are preserved unless you pass `unpack --force` or
+select *Overwrite existing files* in the GUI. This also
+applies to explicit output directories. Each file is published after it
+has been decoded and checked. A failure on a later file can leave earlier
+files in place. Use a private destination directory that other processes
+cannot modify during extraction. Links and Windows reparse points inside
+the output tree are rejected.
+
+Write the destination archive outside the input tree. Packing uses a
+temporary file in the destination directory and replaces the previous
+archive only after the index and file buffers have been written successfully.
 
 ### comparing two paks
 
@@ -79,7 +91,7 @@ Identical files: 4
 
 Lists files only present on either side plus files with different content
 (compared by size, then SHA256). Exits with code 1 when the paks differ, so
-it composes with scripts. `--names-only` skips content hashing. In the GUI,
+scripts can distinguish differences from operational errors (code 2). `--names-only` skips content hashing. In the GUI,
 fill *Pak file 2* and press *Diff vs below*.
 
 ### endpoint configuration (AES)
@@ -105,7 +117,7 @@ The expression supports up to 2 elements:
 ```console
 $ vrepak endpoint-test --endpoint https://example.com/keys.json --expression "$['mainKey', 'dynamicKeys']"
 Your endpoint configuration is valid! Please, avoid any unnecessary modifications!
-main key: 0x...
+main key: [redacted]
 dynamic keys: 512
 
 $ vrepak --endpoint https://example.com/keys.json --expression "$['mainKey', 'dynamicKeys']" info MyGame.pak
@@ -137,51 +149,53 @@ Stock UE paks keep working with the default `stock` engine.
 
 ### packing back with encryption
 
-Passing a key to `pack` writes an encrypted pak (AES-256 index + file data).
-The key comes from `--aes-key`, or from the endpoint's main key when
-`--endpoint` is given. `--encryption-guid` records the key GUID in the footer
+Passing a key when packing a fresh directory encrypts the index and file data.
+The key comes from `--aes-key` or the configured endpoint. With a GUID,
+the endpoint supplies the matching dynamic key if present and falls back
+to its main key otherwise. `--encryption-guid` records the key GUID in the footer
 (Wuthering Waves paks use zeros):
 
 ```console
-$ vrepak --aes-key 0x1234... pack mymod --encryption-guid B8BB... --version V11 --engine wuthering-waves
+$ vrepak --engine wuthering-waves --aes-key 0x1234... pack mymod --encryption-guid B8BB... --version V11
 Packed 65 files to mymod.pak
 ```
 
 With `--engine wuthering-waves`, fresh entries get `--wuwa-custom-data`
 (0 means fully encrypted, 1 means first 0x200000 bytes, 2 means first
 0x800 bytes, 4 means plaintext) and index records use the scrambled WuWa
-layout, so the game reads them back. The footer is stamped with pak version
-12 (Kuro's modified UE 4.26) instead of the stock 11 — games reject
-version-11 footers even when the index content is V11-compatible.
+layout. This profile defaults to V12. A V11 request also produces a V12
+footer. Older versions cannot preserve the CustomData byte and are rejected
+by the CLI and GUI. Stock defaults to V8B.
 
 ### unpack manifest (`vrepak-manifest.json`)
 
-Every `unpack` also writes a `vrepak-manifest.json` next to the extracted
-files. It records exactly how each file was stored: the effective AES key
-(hex), compression method, encryption flag and WuWa `CustomData`, plus the
-pak-level engine, version, mount point, GUID — and whether the *index itself*
-was encrypted plus its key. Keep it safe — it contains keys. Unpacking
-several paks into one directory merges their manifests.
+Unpacking records the selected files with their paths relative to the
+output directory, compression, encryption flag and WuWa CustomData.
+The manifest also records the engine, original version, mount point, GUID
+and index encryption state.
 
-`pack` reads the manifest back automatically, so an unpack → pack roundtrip
-restores the original parameters per file:
+**Keys are omitted by default.** Supply the key or endpoint again when
+repacking encrypted files. For offline reuse, `unpack --store-keys` or
+the GUI checkbox saves plaintext AES keys alongside your files. Keep this
+directory private. Merging into an existing directory may retain previously
+exported keys. Do not share the manifest.
 
-- key per file: `--aes-key` wins, then the manifest key, then the endpoint
-  main key;
-- compression per file: `--compression` wins, then the manifest;
-- a file is encrypted iff the manifest says so (fresh files: iff a key is
-  available) — packing an encrypted file without any key is an error;
-- CustomData per file: `--wuwa-custom-data` wins, then the manifest,
-  otherwise 2;
-- GUID: `--encryption-guid` wins, then the manifest, otherwise zeros;
-- engine: `--engine` wins, then the manifest, otherwise stock;
-- index encryption: `--encrypt-index=true/false` wins, then the manifest's
-  `index_encrypted`, otherwise a key being set. Many game paks (e.g. Wuthering
-  Waves) have a *plaintext* index with encrypted file data — encrypting the
-  index on repack makes the game reject the pak, so the manifest preserves it.
+Packing reads the root manifest automatically. Errors in the manifest
+stop the operation. Compatible manifests may be merged on unpack. If
+the entries require different keys, supply a single explicit key when
+packing or keep the archives separate.
 
-Mount point, version and hash seed always come from flags. The manifest file
-itself is never packed.
+- An explicit key takes priority over stored keys. For encrypted entries,
+  the endpoint key is the fallback. The saved index key is considered
+  separately, including for archives with only the index encrypted.
+- Existing entries retain their encryption flags. New entries use encryption
+  when an explicit or endpoint key is available.
+- Explicit compression, engine, GUID and CustomData settings take priority
+  over the manifest. Fresh WuWa entries default to CustomData 2.
+- `--encrypt-index=true` or `--encrypt-index=false` overrides the saved
+  index flag. Fresh archives with a key default to an encrypted index.
+- Choose the desired mount point, version and hash seed when packing.
+  The root manifest is never included in the archive.
 
 ## gui
 
@@ -200,10 +214,11 @@ $ cargo run -p vrepak_gui
 | Crate | Description |
 |-------|-------------|
 | `vrepak` | Core library: reading/writing `.pak` (fork of [`repak`](https://github.com/trumank/repak)) |
+| `vrepak_app` | Shared packing, extraction, manifest handling and file checks |
 | `vrepak_cli` | `vrepak` binary: `info` / `list` / `hash-list` / `unpack` / `pack` / `get` / `diff` / `endpoint-test` |
 | `vrepak_endpoint` | Endpoint configuration (AES): fetch JSON + JSONPath evaluation + key validation (FModel compatible) |
 | `vrepak_gui` | `vrepak-gui` binary: native egui GUI |
-| `oodle_loader` | Optional Oodle loader (unchanged from upstream) |
+| `oodle_loader` | Oodle loader with SHA-256 verification for downloaded and cached libraries |
 
 ## compatibility
 
@@ -237,15 +252,23 @@ $ cargo run -p vrepak_gui
 [^1]: Except for paks compressed using frozen index which has significant
     complexity and only existed for UE 4.25 anyway.
 [^2]: As of writing. Later versions are likely supported but untested.
-[^3]: Zlib, Gzip, and Zstd are supported. Not all compression algorithms are
+[^3]: Zlib, Gzip, Zstd, LZ4 and optionally Oodle are supported. Not all compression algorithms are
     available in all games.
-[^4]: Writing encrypted paks needs a key (`--aes-key`/`--endpoint` on pack,
-    or keys from `vrepak-manifest.json`); WuWa paks additionally need
+[^4]: Writing encrypted paks needs a key from the CLI, endpoint
+    or `vrepak-manifest.json`. WuWa paks additionally need
     `--engine wuthering-waves` (and matching `--wuwa-custom-data`).
 
 Supports reading and writing encrypted (both index and/or data) and
-compressed paks. The unpack manifest (`vrepak-manifest.json`) records per-file
-keys/compression/encryption so a later `pack` restores them exactly.
+compressed paks. Use `--store-keys` only if the manifest should include plaintext keys.
+
+## development
+
+Run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-features --all-targets -- -D warnings`
+and `cargo test --workspace --locked -- --skip test_oodle` locally.
+The separate `cargo test -p oodle_loader` test requires the pinned native
+library and may download it. Both the CLI and GUI verify the library digest
+before loading. LZ4 and Oodle decoding use at most 64 MiB of scratch space
+per block.
 
 ## notes
 

@@ -17,7 +17,9 @@ fn test_readme_help() {
     let err = cargo_bin_cmd!("vrepak").unwrap_err();
     let help = std::str::from_utf8(&err.as_output().unwrap().stderr).unwrap();
 
-    let readme = std::fs::read_to_string(workspace_dir().join("README.md")).unwrap();
+    let readme = std::fs::read_to_string(workspace_dir().join("README.md"))
+        .unwrap()
+        .replace("\r\n", "\n");
 
     assert!(readme.contains(&format!("```console\n$ vrepak --help\n{help}```")));
 }
