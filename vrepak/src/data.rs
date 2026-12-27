@@ -160,6 +160,10 @@ impl<D: AsRef<[u8]>> PartialEntry<D> {
             let crate::Key::Some(key) = c.key else {
                 return Err(Error::Encrypted);
             };
+            let partial = c.partial_limit.is_some() && custom_data == 2;
+            if partial {
+                entry.flags |= 0x08;
+            }
             let mut remaining = c.partial_limit.unwrap_or(u64::MAX);
             let mut encode = |bytes: &mut Vec<u8>| {
                 crate::entry::pad16(bytes);
@@ -174,7 +178,13 @@ impl<D: AsRef<[u8]>> PartialEntry<D> {
                 PartialEntryData::Slice(input) => {
                     let mut bytes = input.as_ref().to_vec();
                     encode(&mut bytes);
-                    digest.update(&bytes[..self.uncompressed_size as usize]);
+                    let len = if partial {
+                        self.uncompressed_size
+                            .min(crate::entry::wuwa_decrypt_limit(2)?)
+                    } else {
+                        self.uncompressed_size
+                    };
+                    digest.update(&bytes[..len as usize]);
                     encrypted_slice = Some(bytes);
                 }
                 PartialEntryData::Blocks(chunks) => {

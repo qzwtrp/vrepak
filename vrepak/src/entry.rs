@@ -377,11 +377,12 @@ impl Entry {
             (self.offset, self.uncompressed)
         };
         let mut compression_block_size = (self.compression_block_size >> 11) & 0x3f;
-        // A single WuWa block is sized by the file length. The data header
-        // still contains the exact length, but the index stores zero.
-        if wuwa && self.blocks.as_ref().is_some_and(|blocks| blocks.len() == 1) {
-            compression_block_size = 0;
-        } else if (compression_block_size << 11) != self.compression_block_size {
+        // WuWa truncates the single-block length to whole 2 KiB units in
+        // the index. Its exact length remains available in the data header.
+        let short_block = wuwa
+            && self.compression_block_size < (0x3f << 11)
+            && self.blocks.as_ref().is_some_and(|blocks| blocks.len() == 1);
+        if !short_block && (compression_block_size << 11) != self.compression_block_size {
             compression_block_size = 0x3f;
         }
         let bad_blocks = || Error::Other("invalid compression blocks in index".into());
@@ -493,7 +494,22 @@ impl Entry {
         #[allow(unused_mut)]
         let mut data = reader.read_len(stored.try_into().map_err(|_| invalid())?)?;
         let hash = header.hash.ok_or_else(invalid)?;
-        let valid = crate::pak::hash(&data[..self.compressed as usize]).0 == hash.0;
+        // For uncompressed WuWa CustomData 2 the 0x09 header checksums
+        // only the encrypted prefix. Compressed entries hash all stored bytes.
+        let prefix_digest = wuwa_entries(version, engine)
+            && self.is_encrypted()
+            && self.custom_data == 2
+            && method.is_none()
+            && header.flags == 0x09
+            && header.compression_slot.is_none()
+            && header.compressed == self.compressed
+            && header.uncompressed == self.uncompressed;
+        let digest_len = if prefix_digest {
+            self.compressed.min(wuwa_decrypt_limit(2)?)
+        } else {
+            self.compressed
+        };
+        let valid = crate::pak::hash(&data[..digest_len as usize]).0 == hash.0;
         if self.is_encrypted() {
             #[cfg(not(feature = "encryption"))]
             return Err(super::Error::Encryption);
@@ -521,7 +537,8 @@ impl Entry {
         }
 
         // Older vrepak wrote file digests before encryption.
-        if !valid && (!self.is_encrypted() || crate::pak::hash(&data).0 != hash.0) {
+        if !valid && (prefix_digest || !self.is_encrypted() || crate::pak::hash(&data).0 != hash.0)
+        {
             return Err(Error::Other(format!(
                 "file checksum mismatch at {}",
                 self.offset

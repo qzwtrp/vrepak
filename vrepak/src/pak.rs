@@ -1071,10 +1071,7 @@ mod test {
                                             .unwrap();
                                     assert_eq!(header.compression_block_size, size.min(65536));
                                     assert_eq!(blocks.len(), data.len().div_ceil(65536));
-                                    assert_eq!(
-                                        e.compression_block_size,
-                                        if size <= 65536 { 0 } else { 65536 }
-                                    );
+                                    assert_eq!(e.compression_block_size, size.min(65536) & !2047);
                                 } else {
                                     assert_eq!(e.compression_block_size, 126976);
                                 }
@@ -1333,6 +1330,22 @@ mod test {
                 })
                 .collect();
             assert_eq!(back, expected);
+        }
+
+        #[test]
+        fn wuwa_uncompressed_digest_covers_the_encrypted_prefix() {
+            let engine = crate::Engine::WutheringWaves;
+            let mut bytes = write_test_pak(engine, Version::V12, 2, &[("db", vec![3; 4096])]);
+            assert_eq!(bytes[48], 0x09);
+            assert_eq!(bytes[28..48], hash(&bytes[53..53 + 2048]).0);
+            bytes[53] ^= 1;
+            let mut reader = io::Cursor::new(bytes);
+            let pak = PakBuilder::new()
+                .engine(engine)
+                .key(test_key())
+                .reader(&mut reader)
+                .unwrap();
+            assert!(pak.get("db", &mut reader).is_err());
         }
 
         #[test]
