@@ -375,21 +375,16 @@ struct EndpointCache {
 
 fn endpoint_test(action: ActionEndpointTest) -> Result<(), vrepak::Error> {
     let cfg = vrepak_endpoint::EndpointConfig::new(&action.endpoint, &action.expression);
-    println!("endpoint: {}", cfg.endpoint);
     println!("expression: {}", cfg.expression);
     match vrepak_endpoint::fetch_and_resolve(&cfg) {
         Ok((_json, resolved)) => {
             println!(
                 "Your endpoint configuration is valid! Please, avoid any unnecessary modifications!"
             );
-            println!("main key: {}", resolved.main_key_str);
+            println!("main key: [redacted]");
             println!("dynamic keys: {}", resolved.dynamic_keys.len());
             for d in resolved.dynamic_keys.iter().take(10) {
-                if let Some(name) = &d.name {
-                    println!("  {} => {} ({})", d.guid_str, d.key_str, name);
-                } else {
-                    println!("  {} => {}", d.guid_str, d.key_str);
-                }
+                println!("  {} => [redacted]",d.guid_str);
             }
             if resolved.dynamic_keys.len() > 10 {
                 println!("  ... and {} more", resolved.dynamic_keys.len() - 10);

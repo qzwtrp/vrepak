@@ -192,8 +192,7 @@ fn fetch_oodle() -> Result<std::path::PathBuf> {
         check_hash(&buffer)?;
         std::fs::write(&oodle_path, buffer)?;
     }
-    // don't check existing file to allow user to substitute other versions
-    // check_hash(&std::fs::read(&oodle_path)?)?;
+    check_hash(&std::fs::read(&oodle_path)?)?;
     Ok(oodle_path)
 }
 

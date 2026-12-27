@@ -4,6 +4,7 @@
 //! expression that must resolve to either:
 //!   - a single element: the main AES key, or
 //!   - 2 elements: [main_key, dynamic_keys]
+//!
 //! where dynamic_keys is a list of `{guid, key, name?}`.
 //!
 //! Example (Wuthering Waves):
@@ -12,7 +13,7 @@
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EndpointConfig {
     pub endpoint: String,
     pub expression: String,
@@ -23,15 +24,6 @@ impl EndpointConfig {
         Self {
             endpoint: endpoint.into(),
             expression: expression.into(),
-        }
-    }
-}
-
-impl Default for EndpointConfig {
-    fn default() -> Self {
-        Self {
-            endpoint: String::new(),
-            expression: String::new(),
         }
     }
 }
@@ -128,15 +120,22 @@ pub fn fetch_json(endpoint: &str) -> Result<serde_json::Value, EndpointError> {
             "endpoint must start with http:// or https://, got: {url}"
         )));
     }
-    let resp = reqwest::blocking::get(url).map_err(|e| EndpointError::Http(e.to_string()))?;
+    let resp = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build().and_then(|client|client.get(url).send())
+        .map_err(|e| EndpointError::Http(e.without_url().to_string()))?;
     if !resp.status().is_success() {
         return Err(EndpointError::Http(format!(
             "endpoint returned HTTP {}",
             resp.status()
         )));
     }
-    resp.json::<serde_json::Value>()
-        .map_err(|e| EndpointError::Json(e.to_string()))
+    use std::io::Read;
+    const MAX_RESPONSE: u64 = 8 * 1024 * 1024;
+    let mut bytes = Vec::new();
+    resp.take(MAX_RESPONSE+1).read_to_end(&mut bytes).map_err(|_|EndpointError::Http("reading response failed".into()))?;
+    if bytes.len() as u64 > MAX_RESPONSE {return Err(EndpointError::Http("response exceeds 8 MiB".into()))}
+    serde_json::from_slice(&bytes).map_err(|e|EndpointError::Json(e.to_string()))
 }
 
 /// Evaluate JSONPath expression, return list of matched values.
@@ -153,7 +152,7 @@ pub fn evaluate(json: &serde_json::Value, expression: &str) -> Result<Vec<serde_
 /// Parse 256-bit AES key: hex with optional `0x`, or base64 (standard, with/without padding).
 pub fn parse_aes_key(s: &str) -> Result<[u8; 32], EndpointError> {
     let t = s.trim().trim_matches('"').trim().to_string();
-    let err = || EndpointError::Aes(t.clone());
+    let err = || EndpointError::Aes("[redacted]".into());
     // try hex
     let hex_part = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")).unwrap_or(&t);
     if let Ok(bytes) = hex::decode(hex_part) {
@@ -230,10 +229,7 @@ pub fn resolve_keys(
 
     // --- main key ---
     let main_raw = value_to_string(&values[0]).ok_or_else(|| {
-        EndpointError::Validation(format!(
-            "first element must be a hex AES key string, got: {}",
-            values[0]
-        ))
+        EndpointError::Validation("first element must be an AES key string".into())
     })?;
     let main_key = parse_aes_key(&main_raw)?;
 
@@ -241,10 +237,7 @@ pub fn resolve_keys(
     let mut dynamic_keys = Vec::new();
     if values.len() == 2 {
         let arr = values[1].as_array().ok_or_else(|| {
-            EndpointError::Validation(format!(
-                "second element must be a list of {{guid, key}} objects, got: {}",
-                values[1]
-            ))
+            EndpointError::Validation("second element must be a list of dynamic keys".into())
         })?;
         for (i, item) in arr.iter().enumerate() {
             let guid_v = item.get("guid").or_else(|| item.get("Guid")).or_else(|| item.get("GUID")).ok_or_else(|| {
@@ -260,10 +253,10 @@ pub fn resolve_keys(
                 EndpointError::Validation(format!("dynamicKeys[{i}].key must be a string"))
             })?;
             let (guid, guid_str) = parse_guid(&guid_s).map_err(|_| {
-                EndpointError::Validation(format!("dynamicKeys[{i}].guid invalid: {guid_s}"))
+                EndpointError::Validation(format!("dynamicKeys[{i}].guid invalid"))
             })?;
             let key = parse_aes_key(&key_s).map_err(|_| {
-                EndpointError::Validation(format!("dynamicKeys[{i}].key invalid (need 256-bit hex): {key_s}"))
+                EndpointError::Validation(format!("dynamicKeys[{i}].key invalid (need 256-bit key)"))
             })?;
             let name = item
                 .get("name")
@@ -353,6 +346,14 @@ mod tests {
                 {"guid": "434FF6B9EB0C49499655CF4F96316411", "key": "0xF00FB03520688C92C4B547F1F5FD147ABB4C8052ED9CFC69DD770E12B89A9A37"}
             ]
         })
+    }
+
+    #[test]
+    fn errors_do_not_expose_keys() {
+        let bad = "secret-but-malformed";
+        assert!(!parse_aes_key(bad).unwrap_err().to_string().contains(bad));
+        let json=serde_json::json!({"main":bad});
+        assert!(!resolve_keys(&json,"$").unwrap_err().to_string().contains(bad));
     }
 
     #[test]
