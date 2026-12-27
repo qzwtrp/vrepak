@@ -114,8 +114,7 @@ fn test_cli_pack() {
         Unpacked 4 files to {} from {}
     "#, out_dir.to_string_lossy(), out_pak.to_string_lossy()});
     // unpack writes a manifest sidecar: it must parse and list all files
-    let manifest_text =
-        std::fs::read_to_string(out_dir.join("vrepak-manifest.json")).unwrap();
+    let manifest_text = std::fs::read_to_string(out_dir.join("vrepak-manifest.json")).unwrap();
     let manifest: serde_json::Value = serde_json::from_str(&manifest_text).unwrap();
     assert_eq!(manifest["files"].as_array().unwrap().len(), 4);
     std::fs::remove_file(out_dir.join("vrepak-manifest.json")).unwrap();
@@ -138,8 +137,7 @@ fn test_cli_unpack() {
         Unpacked 4 files to {} from ../vrepak/tests/packs/pack_v11.pak
     "#, &dir.path().to_string_lossy()});
     // unpack writes a manifest sidecar next to the files
-    let manifest_text =
-        std::fs::read_to_string(dir.path().join("vrepak-manifest.json")).unwrap();
+    let manifest_text = std::fs::read_to_string(dir.path().join("vrepak-manifest.json")).unwrap();
     let manifest: serde_json::Value = serde_json::from_str(&manifest_text).unwrap();
     assert_eq!(manifest["files"].as_array().unwrap().len(), 4);
     assert!(!dir_diff::is_different("../vrepak/tests/pack/", dir.path().join("point")).unwrap());
@@ -263,4 +261,188 @@ fn test_cli_hashlist() {
         56293a80e0394d252e995f2debccea8223e4b5b2b150bee212729b3b39ac4d46 point/root/test.txt
         e5a00aa9991ac8a5ee3109844d84a55583bd20572ad3ffcd42792f3c36b183ad point/root/zeros.bin
     "#});
+}
+
+#[test]
+fn unpack_subset_and_repack_encrypted_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("files");
+    let output = dir.path().join("result.pak");
+    let key = "42".repeat(32);
+    let archive = dir.path().join("source.pak");
+    cargo_bin_cmd!("vrepak")
+        .args([
+            "-a",
+            &key,
+            "pack",
+            "../vrepak/tests/pack",
+            "-m",
+            "../../../nested/",
+            "--compression",
+            "Zlib",
+            "--encrypt-index=false",
+        ])
+        .arg(&archive)
+        .assert()
+        .success();
+    cargo_bin_cmd!("vrepak")
+        .args([
+            "-a",
+            &key,
+            "unpack",
+            "--store-keys",
+            "-i",
+            "nested/**/*.txt",
+            "-o",
+        ])
+        .arg(&input)
+        .arg(&archive)
+        .assert()
+        .success();
+    let manifest = vrepak::PakManifest::load_if_present(&input)
+        .unwrap()
+        .unwrap();
+    assert_eq!(manifest.files.len(), 2);
+    assert!(manifest.find("nested/root/test.txt").unwrap().encrypted);
+    cargo_bin_cmd!("vrepak")
+        .arg("pack")
+        .arg(&input)
+        .arg(&output)
+        .assert()
+        .success();
+    cargo_bin_cmd!("vrepak")
+        .arg("hash-list")
+        .arg(&output)
+        .assert()
+        .failure();
+    cargo_bin_cmd!("vrepak")
+        .args(["-a", &key, "hash-list"])
+        .arg(&output)
+        .assert()
+        .success();
+    let mut stream = std::fs::File::open(output).unwrap();
+    let pak = vrepak::PakBuilder::new().reader(&mut stream).unwrap();
+    assert_eq!(pak.used_compression(), vec![vrepak::Compression::Zlib]);
+}
+
+#[test]
+fn index_only_key_roundtrip_and_no_implicit_export() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("input");
+    std::fs::create_dir(&src).unwrap();
+    let key = "24".repeat(32);
+    let pak = dir.path().join("first.pak");
+    let out = dir.path().join("out");
+    let repack = dir.path().join("repack.pak");
+    cargo_bin_cmd!("vrepak")
+        .args(["-a", &key, "pack"])
+        .arg(&src)
+        .arg(&pak)
+        .assert()
+        .success();
+    cargo_bin_cmd!("vrepak")
+        .args(["-a", &key, "unpack", "-o"])
+        .arg(&out)
+        .arg(&pak)
+        .assert()
+        .success();
+    assert!(
+        vrepak::PakManifest::load_if_present(&out)
+            .unwrap()
+            .unwrap()
+            .index_key
+            .is_none()
+    );
+    cargo_bin_cmd!("vrepak")
+        .args(["-a", &key, "unpack", "--store-keys", "-o"])
+        .arg(&out)
+        .arg(&pak)
+        .assert()
+        .success();
+    cargo_bin_cmd!("vrepak")
+        .arg("pack")
+        .arg(&out)
+        .arg(&repack)
+        .assert()
+        .success();
+    cargo_bin_cmd!("vrepak")
+        .args(["-a", &key, "info"])
+        .arg(&repack)
+        .assert()
+        .success();
+    cargo_bin_cmd!("vrepak")
+        .arg("info")
+        .arg(&repack)
+        .assert()
+        .failure();
+}
+
+#[test]
+fn failed_pack_keeps_original_and_invalid_manifest_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir(&src).unwrap();
+    let out = dir.path().join("old.pak");
+    std::fs::write(&out, b"original").unwrap();
+    std::fs::write(src.join("a"), b"test").unwrap();
+    cargo_bin_cmd!("vrepak")
+        .args(["pack", "--version", "V5", "--compression", "Zstd"])
+        .arg(&src)
+        .arg(&out)
+        .assert()
+        .failure();
+    assert_eq!(std::fs::read(&out).unwrap(), b"original");
+    std::fs::write(src.join(vrepak::MANIFEST_FILENAME), b"{").unwrap();
+    cargo_bin_cmd!("vrepak")
+        .arg("pack")
+        .arg(&src)
+        .arg(&out)
+        .assert()
+        .failure();
+    assert_eq!(std::fs::read(&out).unwrap(), b"original");
+}
+
+#[test]
+fn wuwa_defaults_and_force() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir(&src).unwrap();
+    let data = vec![17; 300000];
+    std::fs::write(src.join("file"), &data).unwrap();
+    let pak = dir.path().join("test.pak");
+    let key = "42".repeat(32);
+    let cmd = || {
+        let mut c = cargo_bin_cmd!("vrepak");
+        c.args(["-a", &key, "--engine", "wuthering-waves"]);
+        c
+    };
+    cmd()
+        .args(["pack", "--compression", "Zlib"])
+        .arg(&src)
+        .arg(&pak)
+        .assert()
+        .success();
+    cmd().arg("unpack").arg(&pak).assert().success();
+    let file = dir.path().join("test/file");
+    assert_eq!(std::fs::read(&file).unwrap(), data);
+    std::fs::write(&file, b"old").unwrap();
+    cmd()
+        .args(["unpack", "-o"])
+        .arg(dir.path().join("test"))
+        .arg(&pak)
+        .assert()
+        .failure();
+    assert_eq!(std::fs::read(&file).unwrap(), b"old");
+    cmd()
+        .args(["unpack", "--force"])
+        .arg(&pak)
+        .assert()
+        .success();
+    assert_eq!(std::fs::read(file).unwrap(), data);
+    cmd()
+        .args(["pack", "--version", "V8B"])
+        .arg(&src)
+        .arg(&pak)
+        .assert()
+        .failure();
 }

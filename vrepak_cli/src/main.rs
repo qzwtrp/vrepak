@@ -1,12 +1,11 @@
 use std::collections::BTreeMap;
-use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter};
+use std::fs::File;
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 
 use clap::builder::TypedValueParser;
 use clap::{Parser, Subcommand};
 use itertools::Itertools;
-use path_clean::PathClean;
 use path_slash::PathExt;
 use rayon::prelude::*;
 use strum::VariantNames;
@@ -43,8 +42,12 @@ struct ActionHashList {
 #[derive(Parser, Debug)]
 struct ActionUnpack {
     /// Input .pak path
-    #[arg(index = 1)]
+    #[arg(index = 1, required = true)]
     input: Vec<String>,
+
+    /// Store plaintext AES keys in the unpack manifest
+    #[arg(long)]
+    store_keys: bool,
 
     /// Output directory. Defaults to next to input pak
     #[arg(short, long)]
@@ -88,10 +91,9 @@ struct ActionPack {
     /// Version
     #[arg(
         long,
-        default_value_t = vrepak::Version::V8B,
         value_parser = clap::builder::PossibleValuesParser::new(vrepak::Version::VARIANTS).map(|s| s.parse::<vrepak::Version>().unwrap())
     )]
-    version: vrepak::Version,
+    version: Option<vrepak::Version>,
 
     /// Compression
     #[arg(
@@ -216,7 +218,7 @@ struct Args {
     /// and partially encrypted file data).
     #[arg(
         long,
-        value_parser = clap::builder::PossibleValuesParser::new(vrepak::Engine::VARIANTS).map(|s| s.parse::<vrepak::Engine>().unwrap())
+        global = true, value_parser = clap::builder::PossibleValuesParser::new(vrepak::Engine::VARIANTS).map(|s| s.parse::<vrepak::Engine>().unwrap())
     )]
     engine: Option<vrepak::Engine>,
 
@@ -253,7 +255,14 @@ struct ResolvedPakKey {
     source: vrepak_endpoint::KeySource,
 }
 
-fn main() -> Result<(), vrepak::Error> {
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("Error: {e}");
+        std::process::exit(2);
+    }
+}
+
+fn run() -> Result<(), vrepak::Error> {
     let args = Args::parse();
     let explicit_key = args.aes_key;
     let engine = args.engine.unwrap_or(vrepak::Engine::Stock);
@@ -261,13 +270,16 @@ fn main() -> Result<(), vrepak::Error> {
     // Endpoint cache: fetch once per invocation if needed
     let endpoint_cache: Option<EndpointCache> = match (&explicit_key, &args.endpoint) {
         (None, Some(endpoint)) => {
-            let cfg = vrepak_endpoint::EndpointConfig::new(endpoint.clone(), args.expression.clone());
+            let cfg =
+                vrepak_endpoint::EndpointConfig::new(endpoint.clone(), args.expression.clone());
             match vrepak_endpoint::fetch_and_resolve(&cfg) {
                 Ok((_json, resolved)) => Some(EndpointCache { resolved }),
                 Err(e) => {
                     eprintln!("endpoint error: {e}");
-                    eprintln!("hint: use `vrepak endpoint-test --endpoint <URL> --expression <EXPR>` to debug");
-                    std::process::exit(1);
+                    eprintln!(
+                        "hint: use `vrepak endpoint-test --endpoint <URL> --expression <EXPR>` to debug"
+                    );
+                    std::process::exit(2);
                 }
             }
         }
@@ -285,9 +297,9 @@ fn main() -> Result<(), vrepak::Error> {
         }
         if let Some(cache) = &endpoint_cache {
             // peek guid without key
-            let guid = File::open(pak_path)
-                .ok()
-                .and_then(|mut f| vrepak::PakReader::peek_encryption_guid(&mut BufReader::new(&mut f)));
+            let guid = File::open(pak_path).ok().and_then(|mut f| {
+                vrepak::PakReader::peek_encryption_guid(&mut BufReader::new(&mut f))
+            });
             let bytes = cache.resolved.key_for_guid(guid);
             let matched = guid.and_then(|g| {
                 cache
@@ -305,11 +317,13 @@ fn main() -> Result<(), vrepak::Error> {
                 },
             };
             use aes::cipher::KeyInit;
-            return aes::Aes256::new_from_slice(&bytes).ok().map(|cipher| ResolvedPakKey {
-                cipher,
-                hex: vrepak_endpoint::key_to_hex(&bytes),
-                source,
-            });
+            return aes::Aes256::new_from_slice(&bytes)
+                .ok()
+                .map(|cipher| ResolvedPakKey {
+                    cipher,
+                    hex: vrepak_endpoint::key_to_hex(&bytes),
+                    source,
+                });
         }
         None
     };
@@ -337,8 +351,7 @@ fn main() -> Result<(), vrepak::Error> {
         }
         Action::Pack(action) => pack(
             explicit_key,
-            args.endpoint.clone(),
-            args.expression.clone(),
+            endpoint_cache.as_ref().map(|c| c.resolved.main_key),
             args.engine,
             action,
         ),
@@ -366,7 +379,9 @@ fn endpoint_test(action: ActionEndpointTest) -> Result<(), vrepak::Error> {
     println!("expression: {}", cfg.expression);
     match vrepak_endpoint::fetch_and_resolve(&cfg) {
         Ok((_json, resolved)) => {
-            println!("Your endpoint configuration is valid! Please, avoid any unnecessary modifications!");
+            println!(
+                "Your endpoint configuration is valid! Please, avoid any unnecessary modifications!"
+            );
             println!("main key: {}", resolved.main_key_str);
             println!("dynamic keys: {}", resolved.dynamic_keys.len());
             for d in resolved.dynamic_keys.iter().take(10) {
@@ -383,13 +398,19 @@ fn endpoint_test(action: ActionEndpointTest) -> Result<(), vrepak::Error> {
         }
         Err(e) => {
             eprintln!("Your endpoint configuration is NOT valid: {e}");
-            eprintln!("Instruction: expression must return 1-2 elements: main AES key (hex, 256-bit) and optional dynamic list [{{guid, key}}]. Example: $['mainKey', 'dynamicKeys']");
-            std::process::exit(1);
+            eprintln!(
+                "Instruction: expression must return 1-2 elements: main AES key (hex, 256-bit) and optional dynamic list [{{guid, key}}]. Example: $['mainKey', 'dynamicKeys']"
+            );
+            std::process::exit(2);
         }
     }
 }
 
-fn info(aes_key: Option<aes::Aes256>, engine: vrepak::Engine, action: ActionInfo) -> Result<(), vrepak::Error> {
+fn info(
+    aes_key: Option<aes::Aes256>,
+    engine: vrepak::Engine,
+    action: ActionInfo,
+) -> Result<(), vrepak::Error> {
     let mut builder = vrepak::PakBuilder::new().engine(engine);
     if let Some(aes_key) = aes_key {
         builder = builder.key(aes_key);
@@ -411,7 +432,11 @@ fn info(aes_key: Option<aes::Aes256>, engine: vrepak::Engine, action: ActionInfo
     Ok(())
 }
 
-fn list(aes_key: Option<aes::Aes256>, engine: vrepak::Engine, action: ActionList) -> Result<(), vrepak::Error> {
+fn list(
+    aes_key: Option<aes::Aes256>,
+    engine: vrepak::Engine,
+    action: ActionList,
+) -> Result<(), vrepak::Error> {
     let mut builder = vrepak::PakBuilder::new().engine(engine);
     if let Some(aes_key) = aes_key {
         builder = builder.key(aes_key);
@@ -444,7 +469,11 @@ fn list(aes_key: Option<aes::Aes256>, engine: vrepak::Engine, action: ActionList
     Ok(())
 }
 
-fn hash_list(aes_key: Option<aes::Aes256>, engine: vrepak::Engine, action: ActionHashList) -> Result<(), vrepak::Error> {
+fn hash_list(
+    aes_key: Option<aes::Aes256>,
+    engine: vrepak::Engine,
+    action: ActionHashList,
+) -> Result<(), vrepak::Error> {
     let mut builder = vrepak::PakBuilder::new().engine(engine);
     if let Some(aes_key) = aes_key {
         builder = builder.key(aes_key);
@@ -481,7 +510,10 @@ fn hash_list(aes_key: Option<aes::Aes256>, engine: vrepak::Engine, action: Actio
             let mut hasher = sha2::Sha256::new();
             pak.read_file(
                 path,
-                &mut BufReader::new(file.as_ref().unwrap()),
+                &mut BufReader::new(
+                    file.as_ref()
+                        .map_err(|e| vrepak::Error::Other(e.to_string()))?,
+                ),
                 &mut hasher,
             )?;
             let hash = hasher.finalize();
@@ -534,10 +566,7 @@ fn diff(
                 })?
                 .to_slash_lossy()
                 .into_owned();
-            let size = pak
-                .entry_info(&f)
-                .map(|i| i.uncompressed_size)
-                .unwrap_or(0);
+            let size = pak.entry_info(&f).map(|i| i.uncompressed_size).unwrap_or(0);
             map.insert(stripped, (f, size));
         }
         Ok(map)
@@ -557,14 +586,14 @@ fn diff(
                 let mut hasher = sha2::Sha256::new();
                 pak.read_file(
                     path,
-                    &mut BufReader::new(file.as_ref().unwrap()),
+                    &mut BufReader::new(
+                        file.as_ref()
+                            .map_err(|e| vrepak::Error::Other(e.to_string()))?,
+                    ),
                     &mut hasher,
                 )?;
                 let hash = hasher.finalize();
-                hashes
-                    .lock()
-                    .unwrap()
-                    .insert(path.clone(), hash.to_vec());
+                hashes.lock().unwrap().insert(path.clone(), hash.to_vec());
                 Ok(())
             },
         )?;
@@ -576,8 +605,18 @@ fn diff(
     let map1 = stripped(&pak1, &action.strip_prefix)?;
     let map2 = stripped(&pak2, &action.strip_prefix)?;
 
-    println!("--- {} ({}, {} files)", action.input1, pak1.version(), map1.len());
-    println!("+++ {} ({}, {} files)", action.input2, pak2.version(), map2.len());
+    println!(
+        "--- {} ({}, {} files)",
+        action.input1,
+        pak1.version(),
+        map1.len()
+    );
+    println!(
+        "+++ {} ({}, {} files)",
+        action.input2,
+        pak2.version(),
+        map2.len()
+    );
 
     let only1: Vec<&String> = map1.keys().filter(|k| !map2.contains_key(*k)).collect();
     let only2: Vec<&String> = map2.keys().filter(|k| !map1.contains_key(*k)).collect();
@@ -634,23 +673,11 @@ fn diff(
     Ok(())
 }
 
-const STYLE: &str = "[{elapsed_precise}] [{wide_bar}] {pos}/{len} ({eta})";
-
-#[derive(Clone)]
-enum Output {
-    Progress(indicatif::ProgressBar),
-    Stdout,
-}
-impl Output {
-    pub fn println<I: AsRef<str>>(&self, msg: I) {
-        match self {
-            Output::Progress(progress) => progress.println(msg),
-            Output::Stdout => println!("{}", msg.as_ref()),
-        }
-    }
-}
-
-fn unpack_with_keys(per_file_keys: Vec<Option<ResolvedPakKey>>, engine: vrepak::Engine, action: ActionUnpack) -> Result<(), vrepak::Error> {
+fn unpack_with_keys(
+    per_file_keys: Vec<Option<ResolvedPakKey>>,
+    engine: vrepak::Engine,
+    action: ActionUnpack,
+) -> Result<(), vrepak::Error> {
     for (idx, input) in action.input.iter().enumerate() {
         let resolved = per_file_keys.get(idx).cloned().flatten();
         let mut builder = vrepak::PakBuilder::new().engine(engine);
@@ -663,419 +690,113 @@ fn unpack_with_keys(per_file_keys: Vec<Option<ResolvedPakKey>>, engine: vrepak::
             .as_ref()
             .map(PathBuf::from)
             .unwrap_or_else(|| Path::new(input).with_extension(""));
-        match fs::create_dir(&output) {
-            Ok(_) => Ok(()),
-            Err(ref e)
-                if action.output.is_some() && e.kind() == std::io::ErrorKind::AlreadyExists =>
-            {
-                Ok(())
-            }
-            Err(e) => Err(e),
-        }?;
-        if action.output.is_none() && !action.force && output.read_dir()?.next().is_some() {
-            return Err(vrepak::Error::OutputNotEmpty(
-                output.to_string_lossy().to_string(),
-            ));
-        }
-        let mount_point = PathBuf::from(pak.mount_point());
-        let prefix = Path::new(&action.strip_prefix);
-
-        struct UnpackEntry {
-            entry_path: String,
-            out_path: PathBuf,
-            out_dir: PathBuf,
-        }
-
-        let entries = pak
-            .files()
-            .into_iter()
-            .map(|entry_path| {
-                let full_path = mount_point.join(&entry_path);
-                if !action.include.is_empty() {
-                    if let Ok(stripped) = full_path.strip_prefix(prefix) {
-                        let options = glob::MatchOptions {
-                            case_sensitive: true,
-                            require_literal_separator: true,
-                            require_literal_leading_dot: false,
-                        };
-                        if !action.include.iter().any(|i| {
-                            // check full file path
-                            i.matches_path_with(stripped, options)
-                                // check ancestor directories
-                                || stripped.ancestors().skip(1).any(|a| {
-                                    i.matches_path_with(a, options)
-                                        // hack to check ancestor directories with trailing slash
-                                        || i.matches_path_with(&a.join(""), options)
-                                })
-                        }) {
-                            return Ok(None);
-                        }
-                    } else {
-                        return Ok(None);
-                    }
+        let progress = (!action.quiet).then(indicatif::ProgressBar::new_spinner);
+        let saved_key = resolved
+            .filter(|_| action.store_keys)
+            .map(|k| (k.hex, k.source.describe()));
+        let count = vrepak_app::unpack(
+            Path::new(input),
+            &output,
+            &pak,
+            vrepak_app::UnpackOptions {
+                prefix: Path::new(&action.strip_prefix),
+                engine,
+                force: action.force,
+                saved_key,
+            },
+            |rel| {
+                let options = glob::MatchOptions {
+                    case_sensitive: true,
+                    require_literal_separator: true,
+                    require_literal_leading_dot: false,
+                };
+                action.include.is_empty()
+                    || action.include.iter().any(|i| {
+                        rel.ancestors().any(|p| {
+                            i.matches_path_with(p, options)
+                                || i.matches_path_with(&p.join(""), options)
+                        })
+                    })
+            },
+            |path| {
+                if let Some(p) = &progress {
+                    p.inc(1);
                 }
-                let out_path = output
-                    .join(full_path.strip_prefix(prefix).map_err(|_| {
-                        vrepak::Error::PrefixMismatch {
-                            path: full_path.to_string_lossy().to_string(),
-                            prefix: prefix.to_string_lossy().to_string(),
-                        }
-                    })?)
-                    .clean();
-
-                if !out_path.starts_with(&output) {
-                    return Err(vrepak::Error::WriteOutsideOutput(
-                        out_path.to_string_lossy().to_string(),
-                    ));
-                }
-
-                let out_dir = out_path.parent().expect("will be a file").to_path_buf();
-
-                Ok(Some(UnpackEntry {
-                    entry_path,
-                    out_path,
-                    out_dir,
-                }))
-            })
-            .filter_map(|e| e.transpose())
-            .collect::<Result<Vec<_>, vrepak::Error>>()?;
-
-        let progress = (!action.quiet).then(|| {
-            indicatif::ProgressBar::new(entries.len() as u64)
-                .with_style(indicatif::ProgressStyle::with_template(STYLE).unwrap())
-        });
-        let log = match &progress {
-            Some(progress) => Output::Progress(progress.clone()),
-            None => Output::Stdout,
-        };
-
-        entries.par_iter().try_for_each_init(
-            || (progress.clone(), File::open(input)),
-            |(progress, file), entry| -> Result<(), vrepak::Error> {
                 if action.verbose {
-                    log.println(format!("unpacking {}", entry.entry_path));
+                    eprintln!("unpacking {path}");
                 }
-                fs::create_dir_all(&entry.out_dir)?;
-                pak.read_file(
-                    &entry.entry_path,
-                    &mut BufReader::new(
-                        file.as_ref()
-                            .map_err(|e| vrepak::Error::Other(format!("error reading pak: {e}")))?,
-                    ),
-                    &mut fs::File::create(&entry.out_path)?,
-                )?;
-                if let Some(progress) = progress {
-                    progress.inc(1);
-                }
-                Ok(())
             },
         )?;
-        if let Some(progress) = progress {
-            progress.finish();
+        if let Some(p) = progress {
+            p.finish_and_clear();
         }
-
         if !action.quiet {
             println!(
-                "Unpacked {} files to {} from {}",
-                entries.len(),
-                output.display(),
-                input
+                "Unpacked {count} files to {} from {input}",
+                output.display()
             );
         }
-
-        // unpack manifest: how each file was stored (key, compression,
-        // encryption, CustomData), so `pack` can restore it exactly.
-        // Merges with a manifest already present in the output dir.
-        let fresh = vrepak::PakManifest::from_reader(
-            &pak,
-            engine,
-            resolved.as_ref().map(|r| r.hex.clone()),
-            |path| {
-            let encrypted = pak
-                .entry_info(path)
-                .map(|i| i.encrypted)
-                .unwrap_or(false);
-            if !encrypted {
-                return None;
-            }
-            resolved.as_ref().map(|r| {
-                (
-                    r.hex.clone(),
-                    Some(r.source.describe()),
-                )
-            })
-        });
-        let manifest_path = output.join(vrepak::MANIFEST_FILENAME);
-        let manifest = if manifest_path.exists() {
-            let text = fs::read_to_string(&manifest_path)?;
-            let mut existing = vrepak::PakManifest::from_json(&text)?;
-            existing.merge(fresh);
-            existing
-        } else {
-            fresh
-        };
-        manifest
-            .save(&output)
-            .map_err(|e| vrepak::Error::Other(format!("manifest write: {e}")))?;
-        if !action.quiet {
-            log.println(format!(
-                "Wrote {} ({} files)",
-                manifest_path.display(),
-                manifest.files.len()
-            ));
-        }
     }
-
     Ok(())
 }
 
 fn pack(
     aes_key: Option<KeyBytes>,
-    endpoint: Option<String>,
-    expression: String,
+    endpoint: Option<[u8; 32]>,
     engine: Option<vrepak::Engine>,
     args: ActionPack,
 ) -> Result<(), vrepak::Error> {
-    let output = args.output.map(PathBuf::from).unwrap_or_else(|| {
-        // NOTE: don't use `with_extension` here because it will replace e.g. the `.1` in
-        // `test_v1.1`.
-        PathBuf::from(format!("{}.pak", args.input))
-    });
-
-    fn collect_files(paths: &mut Vec<PathBuf>, dir: &Path) -> io::Result<()> {
-        for entry in fs::read_dir(dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            if path.is_dir() {
-                collect_files(paths, &path)?;
-            } else if entry.file_name().to_string_lossy().as_ref() != vrepak::MANIFEST_FILENAME {
-                // the unpack manifest itself is metadata, never payload
-                paths.push(entry.path());
+    let input = Path::new(&args.input);
+    let output = match args.output {
+        Some(p) => PathBuf::from(p),
+        None => vrepak_app::default_output(input)?,
+    };
+    let guid = args
+        .encryption_guid
+        .as_deref()
+        .map(vrepak_endpoint::parse_guid)
+        .transpose()
+        .map_err(|e| vrepak::Error::Other(e.to_string()))?
+        .map(|g| g.0);
+    let progress = (!args.quiet).then(indicatif::ProgressBar::new_spinner);
+    let count = vrepak_app::pack(
+        input,
+        &output,
+        &args.mount_point,
+        vrepak_app::PackOptions {
+            engine,
+            version: args.version,
+            compression: args.compression,
+            explicit: aes_key.map(|k| k.0),
+            endpoint,
+            guid,
+            custom: args.wuwa_custom_data,
+            encrypt_index: args.encrypt_index,
+            seed: args.path_hash_seed,
+        },
+        |path| {
+            if let Some(p) = &progress {
+                p.inc(1);
             }
-        }
-        Ok(())
-    }
-    let input_path = Path::new(&args.input);
-    if !input_path.is_dir() {
-        return Err(vrepak::Error::InputNotADirectory(
-            input_path.to_string_lossy().to_string(),
-        ));
-    }
-    let mut paths = vec![];
-    collect_files(&mut paths, input_path)?;
-    paths.sort();
-
-    // unpack manifest from a previous unpack: per-file defaults (key,
-    // compression, encryption, CustomData) plus pak-level engine/guid.
-    // Explicit flags always win over it.
-    let manifest = vrepak::PakManifest::load_if_present(input_path);
-    if let Some(m) = &manifest {
-        if !args.quiet {
-            println!(
-                "Using {} ({} files) for per-file settings",
-                vrepak::MANIFEST_FILENAME,
-                m.files.len()
-            );
-        }
-    }
-
-    let explicit_bytes = aes_key.map(|k| k.0);
-    // endpoint main key, fetched once (fallback when manifest has no key)
-    let endpoint_bytes: Option<[u8; 32]> = match (&explicit_bytes, &endpoint) {
-        (None, Some(ep)) if !ep.trim().is_empty() => {
-            let cfg = vrepak_endpoint::EndpointConfig::new(ep, &expression);
-            let (_json, resolved) = vrepak_endpoint::fetch_and_resolve(&cfg)
-                .map_err(|e| vrepak::Error::Other(format!("endpoint error: {e}")))?;
-            Some(resolved.key_for_guid(None))
-        }
-        _ => None,
-    };
-    // engine: explicit flag wins, otherwise the manifest, otherwise stock
-    let engine = match engine {
-        Some(e) => e,
-        None => manifest
-            .as_ref()
-            .and_then(|m| m.engine.parse().ok())
-            .unwrap_or(vrepak::Engine::Stock),
-    };
-    let guid = match &args.encryption_guid {
-        Some(s) => {
-            vrepak_endpoint::parse_guid(s)
-                .map(|(g, _)| g)
-                .map_err(|e| vrepak::Error::Other(format!("bad --encryption-guid: {e}")))?
-        }
-        None => manifest
-            .as_ref()
-            .and_then(|m| m.encryption_guid.as_deref())
-            .and_then(|s| vrepak_endpoint::parse_guid(s).ok())
-            .map(|(g, _)| g)
-            .unwrap_or(0),
-    };
-    // index key: explicit flag wins, then endpoint main, then the first
-    // encrypted file's key from the manifest (single-key roundtrips agree
-    // on all three anyway)
-    let index_key_bytes: Option<[u8; 32]> = explicit_bytes.or(endpoint_bytes).or_else(|| {
-        manifest.as_ref().and_then(|m| {
-            m.files
-                .iter()
-                .find(|f| f.encrypted)
-                .and_then(|f| f.key.as_deref())
-        })
-        .and_then(|hex| vrepak_endpoint::parse_aes_key(hex).ok())
-    });
-    // index encryption: explicit flag wins, then the manifest, otherwise
-    // whatever a key being set implies (encrypts fresh packs with a key,
-    // keeps plaintext ones plaintext on keyless rewrite flows)
-    let index_encrypted = match args.encrypt_index {
-        Some(b) => b,
-        None => manifest
-            .as_ref()
-            .map(|m| m.index_encrypted)
-            .unwrap_or(index_key_bytes.is_some()),
-    };
-
-    let mut builder = vrepak::PakBuilder::new()
-        .engine(engine)
-        .encrypt_index(index_encrypted);
-    if let Some(b) = index_key_bytes {
-        use aes::cipher::KeyInit;
-        builder = builder.key(
-            aes::Aes256::new_from_slice(&b).expect("manifest key is 32 bytes"),
-        );
-    }
-    // record a guid only on encrypted paks (an unencrypted pak with a guid
-    // would mislead readers into requesting a key)
-    let manifest_any_encrypted = manifest
-        .as_ref()
-        .map(|m| m.files.iter().any(|f| f.encrypted))
-        .unwrap_or(false);
-    if guid != 0
-        && (index_encrypted
-            || explicit_bytes.is_some()
-            || endpoint_bytes.is_some()
-            || manifest_any_encrypted)
-    {
-        builder = builder.encryption_guid(guid);
-    }
-    let mut pak = builder.writer(
-        BufWriter::new(File::create(&output)?),
-        args.version,
-        args.mount_point,
-        Some(args.path_hash_seed),
-    );
-
-    use indicatif::ProgressIterator;
-
-    let iter = paths.iter();
-    let (log, iter) = if !args.quiet {
-        let iter =
-            iter.progress_with_style(indicatif::ProgressStyle::with_template(STYLE).unwrap());
-        (
-            Output::Progress(iter.progress.clone()),
-            itertools::Either::Left(iter),
-        )
-    } else {
-        (Output::Stdout, itertools::Either::Right(iter))
-    };
-    let log = log.clone();
-    let done_log = log.clone();
-
-    let mut result = None;
-    let result_ref = &mut result;
-    rayon::in_place_scope(|scope| -> Result<(), vrepak::Error> {
-        let (tx, rx) = std::sync::mpsc::sync_channel(0);
-
-        scope.spawn(move |_| {
-            *result_ref = Some(
-                iter.par_bridge()
-                    .try_for_each(|p| -> Result<(), vrepak::Error> {
-                        let rel = &p
-                            .strip_prefix(input_path)
-                            .expect("file not in input directory")
-                            .to_slash()
-                            .expect("failed to convert to slash path");
-                        if args.verbose {
-                            log.println(format!("packing {}", &rel));
-                        }
-                        let meta = manifest.as_ref().and_then(|m| m.find(&rel));
-                        // compression: explicit flag wins, then manifest, then none
-                        let comp: Option<vrepak::Compression> = match args.compression {
-                            Some(c) => Some(c),
-                            None => meta
-                                .and_then(|m| m.compression.as_deref())
-                                .map(|s| {
-                                    s.parse().map_err(|_| {
-                                        vrepak::Error::Other(format!(
-                                            "unknown compression {s:?} for {rel}"
-                                        ))
-                                    })
-                                })
-                                .transpose()?,
-                        };
-                        // key: explicit flag wins, then manifest, then endpoint
-                        let key_bytes: Option<[u8; 32]> = match explicit_bytes {
-                            Some(b) => Some(b),
-                            None => match meta.and_then(|m| m.key.as_deref()) {
-                                Some(hex) => Some(vrepak_endpoint::parse_aes_key(hex).map_err(
-                                    |e| vrepak::Error::Other(format!("bad key for {rel}: {e}")),
-                                )?),
-                                None => endpoint_bytes,
-                            },
-                        };
-                        // encrypt iff the manifest says so, else iff we have a key
-                        let encrypt = match meta {
-                            Some(m) => m.encrypted,
-                            None => key_bytes.is_some(),
-                        };
-                        if encrypt && key_bytes.is_none() {
-                            return Err(vrepak::Error::Other(format!(
-                                "no key for encrypted file {rel} (pass --aes-key/--endpoint)"
-                            )));
-                        }
-                        let custom: u8 = match args.wuwa_custom_data {
-                            Some(n) => n,
-                            None => meta.map(|m| m.custom_data).unwrap_or(2),
-                        };
-                        let entry = vrepak::EntryBuilder::for_compression(comp)
-                            .build_entry(true, std::fs::read(p)?)?;
-
-                        tx.send((
-                            rel.to_string(),
-                            entry,
-                            if encrypt { key_bytes } else { None },
-                            custom,
-                        ))
-                        .unwrap();
-                        Ok(())
-                    }),
-            );
-        });
-
-        use std::sync::atomic::{AtomicBool, Ordering};
-        let any_encrypted = AtomicBool::new(false);
-        for (path, entry, key, custom) in rx {
-            if key.is_some() {
-                any_encrypted.store(true, Ordering::Relaxed);
+            if args.verbose {
+                eprintln!("packing {path}");
             }
-            pak.write_entry_with_key(path, entry, key, custom)?;
-        }
-        if !args.quiet && any_encrypted.load(Ordering::Relaxed) {
-            done_log.println("(encrypted entries packed)");
-        }
-        Ok(())
-    })?;
-    result.unwrap()?;
-
-    pak.write_index()?;
-
+        },
+    )?;
+    if let Some(p) = progress {
+        p.finish_and_clear();
+    }
     if !args.quiet {
-        println!("Packed {} files to {}", paths.len(), output.display());
+        println!("Packed {count} files to {}", output.display());
     }
-
     Ok(())
 }
 
-fn get(aes_key: Option<aes::Aes256>, engine: vrepak::Engine, args: ActionGet) -> Result<(), vrepak::Error> {
+fn get(
+    aes_key: Option<aes::Aes256>,
+    engine: vrepak::Engine,
+    args: ActionGet,
+) -> Result<(), vrepak::Error> {
     let mut reader = BufReader::new(File::open(&args.input)?);
     let mut builder = vrepak::PakBuilder::new().engine(engine);
     if let Some(aes_key) = aes_key {

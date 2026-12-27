@@ -39,10 +39,26 @@ impl StatusKind {
 }
 
 enum JobResult {
-    EndpointJson { pretty: String, ok: bool, status: String },
-    EndpointTest { report: String, ok: bool, status: String },
-    Pak { text: String, ok: bool, status: String },
-    Pack { text: String, ok: bool, status: String },
+    EndpointJson {
+        pretty: String,
+        ok: bool,
+        status: String,
+    },
+    EndpointTest {
+        report: String,
+        ok: bool,
+        status: String,
+    },
+    Pak {
+        text: String,
+        ok: bool,
+        status: String,
+    },
+    Pack {
+        text: String,
+        ok: bool,
+        status: String,
+    },
 }
 
 fn aes_from_bytes(bytes: &[u8; 32]) -> aes::Aes256 {
@@ -94,10 +110,7 @@ fn resolve_key_for_pak(
         let bytes = resolved.key_for_guid(guid);
         let source = match matched {
             Some(g) => KeySource::EndpointDynamic { guid: g },
-            None => KeySource::EndpointMain {
-                guid,
-                dynamics,
-            },
+            None => KeySource::EndpointMain { guid, dynamics },
         };
         return Ok((
             Some(aes_from_bytes(&bytes)),
@@ -180,52 +193,20 @@ fn pak_unpack_with_key(
     }
     let mut reader = BufReader::new(File::open(pak_path).map_err(|e| e.to_string())?);
     let pak = builder.reader(&mut reader).map_err(|e| e.to_string())?;
-    std::fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
-    let mount = PathBuf::from(pak.mount_point());
-    let prefix = PathBuf::from("../../../");
-    let mut reader2 = BufReader::new(File::open(pak_path).map_err(|e| e.to_string())?);
-    let mut count = 0;
-    for f in pak.files() {
-        let rel = mount
-            .join(&f)
-            .strip_prefix(&prefix)
-            .map_err(|e| e.to_string())?
-            .to_path_buf();
-        let out_path = PathBuf::from(out_dir).join(&rel);
-        if let Some(parent) = out_path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        let mut out_file = File::create(&out_path).map_err(|e| e.to_string())?;
-        pak.read_file(&f, &mut reader2, &mut out_file)
-            .map_err(|e| e.to_string())?;
-        count += 1;
-    }
-    // unpack manifest sidecar (merged with any manifest already there)
-    let fresh = vrepak::PakManifest::from_reader(&pak, engine, key_hex.clone(), |path| {
-        let encrypted = pak
-            .entry_info(path)
-            .map(|i| i.encrypted)
-            .unwrap_or(false);
-        if !encrypted {
-            return None;
-        }
-        key_hex
-            .clone()
-            .map(|hex| (hex, key_source.clone()))
-    });
-    let out_dir_path = PathBuf::from(out_dir);
-    let manifest_path = out_dir_path.join(vrepak::MANIFEST_FILENAME);
-    let manifest = if manifest_path.exists() {
-        let text = std::fs::read_to_string(&manifest_path).map_err(|e| e.to_string())?;
-        let mut existing = vrepak::PakManifest::from_json(&text).map_err(|e| e.to_string())?;
-        existing.merge(fresh);
-        existing
-    } else {
-        fresh
-    };
-    manifest
-        .save(&out_dir_path)
-        .map_err(|e| e.to_string())?;
+    let count = vrepak_app::unpack(
+        std::path::Path::new(pak_path),
+        std::path::Path::new(out_dir),
+        &pak,
+        vrepak_app::UnpackOptions {
+            prefix: std::path::Path::new("../../../"),
+            engine,
+            force: false,
+            saved_key: key_hex.zip(key_source),
+        },
+        |_| true,
+        |_| {},
+    )
+    .map_err(|e| e.to_string())?;
     Ok(format!("Unpacked {count} files to {out_dir}"))
 }
 
@@ -246,25 +227,24 @@ fn pak_diff_text(
         expression: &Option<String>,
         engine: vrepak::Engine,
     ) -> Result<vrepak::PakReader, String> {
-        let (key, _, _) = resolve_key_for_pak(pak_path, aes_key.clone(), endpoint.clone(), expression.clone())?;
+        let (key, _, _) = resolve_key_for_pak(
+            pak_path,
+            aes_key.clone(),
+            endpoint.clone(),
+            expression.clone(),
+        )?;
         let mut builder = vrepak::PakBuilder::new().engine(engine);
         if let Some(k) = key {
             builder = builder.key(k);
         }
-        let mut reader =
-            BufReader::new(File::open(pak_path).map_err(|e| e.to_string())?);
+        let mut reader = BufReader::new(File::open(pak_path).map_err(|e| e.to_string())?);
         builder.reader(&mut reader).map_err(|e| e.to_string())
     }
-    fn hash_file(
-        pak: &vrepak::PakReader,
-        pak_path: &str,
-        path: &str,
-    ) -> Result<Vec<u8>, String> {
+    fn hash_file(pak: &vrepak::PakReader, pak_path: &str, path: &str) -> Result<Vec<u8>, String> {
         use sha2::Digest;
 
         let mut hasher = sha2::Sha256::new();
-        let mut reader =
-            BufReader::new(File::open(pak_path).map_err(|e| e.to_string())?);
+        let mut reader = BufReader::new(File::open(pak_path).map_err(|e| e.to_string())?);
         pak.read_file(path, &mut reader, &mut hasher)
             .map_err(|e| e.to_string())?;
         Ok(hasher.finalize().to_vec())
@@ -330,149 +310,6 @@ fn pak_diff_text(
     Ok(out)
 }
 
-fn pak_pack_text(
-    input: &str,
-    output: &str,
-    mount: &str,
-    version: vrepak::Version,
-    compression: Option<vrepak::Compression>,
-    explicit_bytes: Option<[u8; 32]>,
-    endpoint_bytes: Option<[u8; 32]>,
-    guid: Option<u128>,
-    custom_data: Option<u8>,
-    engine: vrepak::Engine,
-    manifest: Option<vrepak::PakManifest>,
-) -> Result<String, String> {
-    fn collect_files(paths: &mut Vec<PathBuf>, dir: &std::path::Path) -> std::io::Result<()> {
-        for entry in std::fs::read_dir(dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            if path.is_dir() {
-                collect_files(paths, &path)?;
-            } else if entry.file_name().to_string_lossy().as_ref() != vrepak::MANIFEST_FILENAME {
-                paths.push(path);
-            }
-        }
-        Ok(())
-    }
-    let input_path = std::path::Path::new(input);
-    if !input_path.is_dir() {
-        return Err(format!("input is not a directory: {input}"));
-    }
-    let mut paths = vec![];
-    collect_files(&mut paths, input_path).map_err(|e| e.to_string())?;
-    paths.sort();
-
-    // index key: explicit key wins, then endpoint main, then the first
-    // encrypted file's key from the manifest
-    let index_key_bytes: Option<[u8; 32]> = explicit_bytes
-        .or(endpoint_bytes)
-        .or_else(|| {
-            manifest
-                .as_ref()
-                .and_then(|m| {
-                    m.files
-                        .iter()
-                        .find(|f| f.encrypted)
-                        .and_then(|f| f.key.as_deref())
-                })
-                .and_then(|hex| vrepak_endpoint::parse_aes_key(hex).ok())
-        });
-    // guid: explicit field wins, then manifest, then zeros
-    let guid: u128 = match guid {
-        Some(g) => g,
-        None => manifest
-            .as_ref()
-            .and_then(|m| m.encryption_guid.as_deref())
-            .and_then(|s| vrepak_endpoint::parse_guid(s).ok())
-            .map(|(g, _)| g)
-            .unwrap_or(0),
-    };
-    // index encryption: reproduce the manifest state, otherwise derive
-    // from key presence (encrypt fresh packs that have a key)
-    let index_encrypted = manifest
-        .as_ref()
-        .map(|m| m.index_encrypted)
-        .unwrap_or(index_key_bytes.is_some());
-    let mut builder = vrepak::PakBuilder::new()
-        .engine(engine)
-        .encrypt_index(index_encrypted);
-    if let Some(b) = index_key_bytes {
-        use aes::cipher::KeyInit;
-        builder = builder.key(aes::Aes256::new_from_slice(&b).expect("32-byte key"));
-    }
-    if index_key_bytes.is_some() && guid != 0 {
-        builder = builder.encryption_guid(guid);
-    }
-    let mut pak = builder.writer(
-        std::io::BufWriter::new(File::create(output).map_err(|e| e.to_string())?),
-        version,
-        mount.to_string(),
-        Some(0),
-    );
-    let mut any_encrypted = false;
-    for p in &paths {
-        let rel = p
-            .strip_prefix(input_path)
-            .map_err(|e| e.to_string())?
-            .to_string_lossy()
-            .replace('\\', "/");
-        let meta = manifest.as_ref().and_then(|m| m.find(&rel));
-        let comp = match compression {
-            Some(c) => Some(c),
-            None => meta
-                .and_then(|m| m.compression.as_deref())
-                .map(|s| {
-                    s.parse::<vrepak::Compression>().map_err(|_| {
-                        format!("unknown compression {s:?} for {rel}")
-                    })
-                })
-                .transpose()?,
-        };
-        let kb: Option<[u8; 32]> = match explicit_bytes {
-            Some(b) => Some(b),
-            None => match meta.and_then(|m| m.key.as_deref()) {
-                Some(hex) => Some(
-                    vrepak_endpoint::parse_aes_key(hex)
-                        .map_err(|e| format!("bad key for {rel}: {e}"))?,
-                ),
-                None => endpoint_bytes,
-            },
-        };
-        let encrypt = match meta {
-            Some(m) => m.encrypted,
-            None => kb.is_some(),
-        };
-        if encrypt && kb.is_none() {
-            return Err(format!(
-                "no key for encrypted file {rel} (set AES key or endpoint)"
-            ));
-        }
-        let custom: u8 = match custom_data {
-            Some(n) => n,
-            None => meta.map(|m| m.custom_data).unwrap_or(2),
-        };
-        let data = std::fs::read(p).map_err(|e| e.to_string())?;
-        let entry = vrepak::EntryBuilder::for_compression(comp)
-            .build_entry(true, data)
-            .map_err(|e| e.to_string())?;
-        if encrypt {
-            any_encrypted = true;
-        }
-        pak.write_entry_with_key(rel, entry, if encrypt { kb } else { None }, custom)
-            .map_err(|e| e.to_string())?;
-    }
-    pak.write_index().map_err(|e| e.to_string())?;
-    Ok(if any_encrypted {
-        format!(
-            "Packed {} files to {output} (encrypted, engine {engine})",
-            paths.len()
-        )
-    } else {
-        format!("Packed {} files to {output}", paths.len())
-    })
-}
-
 struct GuiApp {
     tab: Tab,
     endpoint: String,
@@ -488,7 +325,8 @@ struct GuiApp {
     pack_input: String,
     pack_output: String,
     pack_mount: String,
-    pack_version: vrepak::Version,
+    pack_version: Option<vrepak::Version>,
+    store_keys: bool,
     pack_compression: Option<vrepak::Compression>,
     pack_guid: String,
     pack_custom_data: String,
@@ -519,7 +357,8 @@ impl GuiApp {
             pack_input: String::new(),
             pack_output: String::new(),
             pack_mount: "../../../".to_string(),
-            pack_version: vrepak::Version::V8B,
+            pack_version: None,
+            store_keys: false,
             pack_compression: None,
             pack_guid: String::new(),
             pack_custom_data: String::new(),
@@ -591,8 +430,7 @@ impl GuiApp {
         self.set_status("Fetching endpoint…", StatusKind::Info);
         self.spawn_job(move || match vrepak_endpoint::fetch_json(&endpoint) {
             Ok(v) => {
-                let mut pretty =
-                    serde_json::to_string_pretty(&v).unwrap_or_else(|e| e.to_string());
+                let mut pretty = serde_json::to_string_pretty(&v).unwrap_or_else(|e| e.to_string());
                 if pretty.len() > 20000 {
                     pretty.truncate(20000);
                     pretty.push_str("\n…(truncated)");
@@ -612,16 +450,11 @@ impl GuiApp {
     }
 
     fn on_test(&mut self) {
-        if self.busy
-            || self.endpoint.trim().is_empty()
-            || self.expression.trim().is_empty()
-        {
+        if self.busy || self.endpoint.trim().is_empty() || self.expression.trim().is_empty() {
             return;
         }
-        let cfg = vrepak_endpoint::EndpointConfig::new(
-            self.endpoint.clone(),
-            self.expression.clone(),
-        );
+        let cfg =
+            vrepak_endpoint::EndpointConfig::new(self.endpoint.clone(), self.expression.clone());
         self.set_status("Testing expression…", StatusKind::Info);
         self.spawn_job(move || match vrepak_endpoint::fetch_and_resolve(&cfg) {
             Ok((_json, resolved)) => {
@@ -651,10 +484,8 @@ impl GuiApp {
     }
 
     fn on_ok(&mut self) {
-        let cfg = vrepak_endpoint::EndpointConfig::new(
-            self.endpoint.clone(),
-            self.expression.clone(),
-        );
+        let cfg =
+            vrepak_endpoint::EndpointConfig::new(self.endpoint.clone(), self.expression.clone());
         let path = vrepak_endpoint::default_config_path();
         match vrepak_endpoint::save_config(&path, &cfg) {
             Ok(()) => self.set_status(
@@ -743,15 +574,26 @@ impl GuiApp {
             Ok(v) => v,
             Err(e) => {
                 self.pak_output = e.clone();
-                self.set_status(format!("Unpack failed [key resolution]: {e}"), StatusKind::Err);
+                self.set_status(
+                    format!("Unpack failed [key resolution]: {e}"),
+                    StatusKind::Err,
+                );
                 return;
             }
         };
+        let hex = hex.filter(|_| self.store_keys);
         let source_str = source.describe();
         let engine = self.engine;
         self.set_status("Unpacking…", StatusKind::Info);
-        self.spawn_job(
-            move || match pak_unpack_with_key(&pak_path, &out_dir, key, engine, hex, Some(source_str.clone())) {
+        self.spawn_job(move || {
+            match pak_unpack_with_key(
+                &pak_path,
+                &out_dir,
+                key,
+                engine,
+                hex,
+                Some(source_str.clone()),
+            ) {
                 Ok(t) => JobResult::Pak {
                     text: t.clone(),
                     ok: true,
@@ -762,15 +604,12 @@ impl GuiApp {
                     ok: false,
                     status: format!("Unpack failed [key: {source_str}]: {e}"),
                 },
-            },
-        );
+            }
+        });
     }
 
     fn on_diff(&mut self) {
-        if self.busy
-            || self.pak_path.trim().is_empty()
-            || self.pak_path2.trim().is_empty()
-        {
+        if self.busy || self.pak_path.trim().is_empty() || self.pak_path2.trim().is_empty() {
             return;
         }
         let pak1 = self.pak_path.clone();
@@ -783,18 +622,20 @@ impl GuiApp {
         };
         let engine = self.engine;
         self.set_status("Diffing…", StatusKind::Info);
-        self.spawn_job(move || match pak_diff_text(&pak1, &pak2, aes, ep, ex, engine) {
-            Ok(t) => JobResult::Pak {
-                text: t.clone(),
-                ok: true,
-                status: t.lines().last().unwrap_or("Diff done").to_string(),
+        self.spawn_job(
+            move || match pak_diff_text(&pak1, &pak2, aes, ep, ex, engine) {
+                Ok(t) => JobResult::Pak {
+                    text: t.clone(),
+                    ok: true,
+                    status: t.lines().last().unwrap_or("Diff done").to_string(),
+                },
+                Err(e) => JobResult::Pak {
+                    text: e.clone(),
+                    ok: false,
+                    status: format!("Diff failed: {e}"),
+                },
             },
-            Err(e) => JobResult::Pak {
-                text: e.clone(),
-                ok: false,
-                status: format!("Diff failed: {e}"),
-            },
-        });
+        );
     }
 
     /// Single-line labeled field with an optional trailing button.
@@ -829,9 +670,7 @@ impl GuiApp {
 
     /// Rows of multiline code that fill the remaining panel height.
     fn fill_rows(ui: &egui::Ui) -> usize {
-        let line_h = ui
-            .text_style_height(&egui::TextStyle::Monospace)
-            .max(10.0);
+        let line_h = ui.text_style_height(&egui::TextStyle::Monospace).max(10.0);
         ((ui.available_height() - 8.0) / line_h).max(6.0) as usize
     }
 
@@ -839,7 +678,13 @@ impl GuiApp {
         ui.columns(2, |cols| {
             // left: endpoint + raw JSON
             cols[0].vertical(|ui| {
-                if Self::field_row(ui, "Endpoint", &mut self.endpoint, "https://...", Some("Send")) {
+                if Self::field_row(
+                    ui,
+                    "Endpoint",
+                    &mut self.endpoint,
+                    "https://...",
+                    Some("Send"),
+                ) {
                     self.on_send();
                 }
                 let rows = Self::fill_rows(ui);
@@ -903,6 +748,7 @@ impl GuiApp {
             if ui.button("List").clicked() {
                 self.on_list();
             }
+            ui.checkbox(&mut self.store_keys, "Store plaintext keys in manifest");
             if ui.button("Unpack").clicked() {
                 self.on_unpack();
             }
@@ -948,21 +794,20 @@ impl GuiApp {
             r"C:\mods\mymod.pak",
             None,
         );
-        Self::field_row(
-            ui,
-            "Mount point",
-            &mut self.pack_mount,
-            "../../../",
-            None,
-        );
+        Self::field_row(ui, "Mount point", &mut self.pack_mount, "../../../", None);
         ui.horizontal(|ui| {
             ui.label("Version");
             egui::ComboBox::from_id_salt("pack_version")
-                .selected_text(self.pack_version.to_string())
+                .selected_text(
+                    self.pack_version
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "Auto".into()),
+                )
                 .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.pack_version, None, "Auto");
                     for name in vrepak::Version::VARIANTS {
                         let v: vrepak::Version = name.parse().unwrap();
-                        ui.selectable_value(&mut self.pack_version, v, *name);
+                        ui.selectable_value(&mut self.pack_version, Some(v), *name);
                     }
                 });
             ui.label("Compression");
@@ -1031,10 +876,7 @@ impl GuiApp {
                 Ok(b) => Some(b),
                 Err(e) => {
                     self.pack_log = e.to_string();
-                    self.set_status(
-                        format!("Pack failed [key]: {e}"),
-                        StatusKind::Err,
-                    );
+                    self.set_status(format!("Pack failed [key]: {e}"), StatusKind::Err);
                     return;
                 }
             },
@@ -1047,24 +889,13 @@ impl GuiApp {
                     Ok((_json, resolved)) => Some(resolved.key_for_guid(None)),
                     Err(e) => {
                         self.pack_log = e.to_string();
-                        self.set_status(
-                            format!("Pack failed [endpoint]: {e}"),
-                            StatusKind::Err,
-                        );
+                        self.set_status(format!("Pack failed [endpoint]: {e}"), StatusKind::Err);
                         return;
                     }
                 }
             }
             _ => None,
         };
-        let manifest = vrepak::PakManifest::load_if_present(std::path::Path::new(&input));
-        if let Some(m) = &manifest {
-            self.pack_log = format!(
-                "Using {} ({} files) for per-file settings.\n",
-                vrepak::MANIFEST_FILENAME,
-                m.files.len()
-            );
-        }
         let guid: Option<u128> = if self.pack_guid.trim().is_empty() {
             None
         } else {
@@ -1072,10 +903,7 @@ impl GuiApp {
                 Ok((g, _)) => Some(g),
                 Err(e) => {
                     self.pack_log = e.to_string();
-                    self.set_status(
-                        format!("Pack failed [guid]: {e}"),
-                        StatusKind::Err,
-                    );
+                    self.set_status(format!("Pack failed [guid]: {e}"), StatusKind::Err);
                     return;
                 }
             }
@@ -1086,8 +914,7 @@ impl GuiApp {
             match self.pack_custom_data.trim().parse() {
                 Ok(n) => Some(n),
                 Err(_) => {
-                    self.pack_log =
-                        "CustomData must be a number (0, 1, 2 or 4)".to_string();
+                    self.pack_log = "CustomData must be a number (0, 1, 2 or 4)".to_string();
                     self.set_status("Pack failed [custom data]", StatusKind::Err);
                     return;
                 }
@@ -1098,20 +925,26 @@ impl GuiApp {
         let compression = self.pack_compression;
         let engine = self.engine;
         self.set_status("Packing…", StatusKind::Info);
-        self.spawn_job(
-            move || match pak_pack_text(
-                &input,
-                &output,
+        self.spawn_job(move || {
+            match vrepak_app::pack(
+                std::path::Path::new(&input),
+                std::path::Path::new(&output),
                 &mount,
-                version,
-                compression,
-                explicit_bytes,
-                endpoint_bytes,
-                guid,
-                custom_data,
-                engine,
-                manifest,
-            ) {
+                vrepak_app::PackOptions {
+                    engine: Some(engine),
+                    version,
+                    compression,
+                    explicit: explicit_bytes,
+                    endpoint: endpoint_bytes,
+                    guid,
+                    custom: custom_data,
+                    ..Default::default()
+                },
+                |_| {},
+            )
+            .map(|count| format!("Packed {count} files to {output}"))
+            .map_err(|e| e.to_string())
+            {
                 Ok(t) => JobResult::Pack {
                     text: t.clone(),
                     ok: true,
@@ -1122,8 +955,8 @@ impl GuiApp {
                     ok: false,
                     status: format!("Pack failed: {e}"),
                 },
-            },
-        );
+            }
+        });
     }
 }
 

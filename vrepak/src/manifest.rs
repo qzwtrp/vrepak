@@ -12,7 +12,7 @@ const MANIFEST_FORMAT: u32 = 1;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileMeta {
-    /// pak-relative path with `/` separators (as listed by `list`)
+    /// Path relative to the extraction directory, with / separators.
     pub path: String,
     /// compression method name (`Zlib`, `Gzip`, `Zstd`, `LZ4`, `Oodle`) or null
     pub compression: Option<String>,
@@ -77,6 +77,10 @@ impl PakManifest {
     pub fn from_json(s: &str) -> Result<Self, crate::Error> {
         let manifest: Self =
             serde_json::from_str(s).map_err(|e| crate::Error::Other(format!("manifest parse: {e}")))?;
+        let mut paths = std::collections::HashSet::new();
+        if manifest.files.iter().any(|f| !paths.insert(&f.path)) {
+            return Err(crate::Error::Other("duplicate manifest path".into()));
+        }
         if manifest.format != MANIFEST_FORMAT {
             return Err(crate::Error::Other(format!(
                 "unsupported manifest format {}",
@@ -98,11 +102,19 @@ impl PakManifest {
         reader: &crate::PakReader,
         engine: crate::Engine,
         index_key_hex: Option<String>,
-        mut key_hex_for: F,
+        key_hex_for: F,
     ) -> Self
     where
         F: FnMut(&str) -> Option<(String, Option<String>)>,
     {
+        Self::from_selection(reader, engine, index_key_hex, reader.files().into_iter().map(|p| (p.clone(), p)), key_hex_for)
+    }
+
+    /// Include only extracted files, with both their archive and on-disk paths.
+    pub fn from_selection<F>(
+        reader: &crate::PakReader, engine: crate::Engine, index_key_hex: Option<String>,
+        selected: impl IntoIterator<Item=(String,String)>, mut key_hex_for: F,
+    ) -> Self where F: FnMut(&str) -> Option<(String, Option<String>)> {
         let index_encrypted = reader.encrypted_index();
         let mut manifest = Self::new(
             engine,
@@ -112,14 +124,12 @@ impl PakManifest {
             index_encrypted,
             index_key_hex,
         );
-        let mut files = reader.files();
-        files.sort();
-        for path in files {
+        for (path, relative) in selected {
             let info = reader.entry_info(&path);
             let (key, key_source) = key_hex_for(&path).unzip();
             let key_source = key_source.flatten();
             manifest.files.push(FileMeta {
-                path,
+                path: relative,
                 compression: info
                     .as_ref()
                     .and_then(|i| i.compression)
@@ -138,14 +148,11 @@ impl PakManifest {
     /// Merge another manifest in (used when unpacking several paks into one
     /// directory): per-file entries from `other` win, pak-level fields too.
     pub fn merge(&mut self, other: Self) {
-        for f in other.files {
-            if let Some(slot) = self.files.iter_mut().find(|e| e.path == f.path) {
-                *slot = f;
-            } else {
-                self.files.push(f);
-            }
+        let mut files = std::collections::BTreeMap::new();
+        for f in self.files.drain(..).chain(other.files) {
+            files.insert(f.path.clone(), f);
         }
-        self.files.sort_by(|a, b| a.path.cmp(&b.path));
+        self.files = files.into_values().collect();
         self.engine = other.engine;
         self.pak_version = other.pak_version;
         self.mount_point = other.mount_point;
@@ -154,10 +161,12 @@ impl PakManifest {
         self.index_key = other.index_key;
     }
 
-    pub fn load_if_present(dir: &std::path::Path) -> Option<Self> {
-        std::fs::read_to_string(dir.join(MANIFEST_FILENAME))
-            .ok()
-            .and_then(|s| Self::from_json(&s).ok())
+    pub fn load_if_present(dir: &std::path::Path) -> Result<Option<Self>, crate::Error> {
+        match std::fs::read_to_string(dir.join(MANIFEST_FILENAME)) {
+            Ok(text) => Self::from_json(&text).map(Some),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
     }
 
     pub fn save(&self, dir: &std::path::Path) -> Result<(), crate::Error> {

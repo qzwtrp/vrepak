@@ -12,7 +12,8 @@ name = "vrepak-gui"
 path = "src/main.rs"
 
 [dependencies]
-vrepak = { path = "../vrepak" }
+vrepak_app = { path = "../vrepak_app" }
+vrepak = { path = "../vrepak", features = ["oodle"] }
 vrepak_endpoint = { path = "../vrepak_endpoint" }
 eframe = "0.32"
 rfd = "0.15"

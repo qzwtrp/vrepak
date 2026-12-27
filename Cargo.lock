@@ -2914,12 +2914,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
 
 [[package]]
-name = "path-clean"
-version = "1.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "17359afc20d7ab31fdb42bb844c8b3bb1dabd7dcf7e68428492da7f16966fcef"
-
-[[package]]
 name = "path-slash"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4307,6 +4301,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "vrepak_app"
+version = "0.5.0"
+dependencies = [
+ "aes",
+ "path-slash",
+ "rayon",
+ "tempfile",
+ "vrepak",
+ "vrepak_endpoint",
+]
+
+[[package]]
 name = "vrepak_cli"
 version = "0.5.0"
 dependencies = [
@@ -4320,7 +4326,6 @@ dependencies = [
  "indicatif",
  "indoc",
  "itertools",
- "path-clean",
  "path-slash",
  "rayon",
  "serde_json",
@@ -4328,6 +4333,7 @@ dependencies = [
  "strum 0.27.2",
  "tempfile",
  "vrepak",
+ "vrepak_app",
  "vrepak_endpoint",
 ]
 
@@ -4356,6 +4362,7 @@ dependencies = [
  "sha2",
  "strum 0.27.2",
  "vrepak",
+ "vrepak_app",
  "vrepak_endpoint",
 ]
 
