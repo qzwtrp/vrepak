@@ -133,6 +133,7 @@ pub struct PakReader {
 /// Per-file storage metadata (for manifests and diagnostics).
 #[derive(Debug, Clone)]
 pub struct EntryInfo {
+    pub offset: u64,
     pub compression: Option<Compression>,
     pub encrypted: bool,
     pub custom_data: u8,
@@ -338,6 +339,7 @@ impl PakReader {
     /// Per-file storage metadata for manifests/diagnostics.
     pub fn entry_info(&self, path: &str) -> Option<EntryInfo> {
         self.pak.index.entries().get(path).map(|e| EntryInfo {
+            offset: e.offset,
             compression: e
                 .compression_slot
                 .and_then(|slot| self.pak.compression.get(slot as usize).cloned())
@@ -465,6 +467,20 @@ impl<W: Write + Seek> PakWriter<W> {
             )?,
         );
 
+        Ok(())
+    }
+
+    /// Preserve an original WuWa sector boundary after preceding files change.
+    /// Never seek to an untrusted manifest offset or emit more than one sector.
+    pub fn align_to_source(&mut self, offset: Option<u64>) -> Result<(), Error> {
+        const SECTOR: u64 = 2048;
+        if self.engine == crate::Engine::WutheringWaves
+            && offset.is_some_and(|offset| offset.is_multiple_of(SECTOR))
+        {
+            let padding = self.writer.stream_position()?.wrapping_neg() % SECTOR;
+            self.writer
+                .write_all(&[0; SECTOR as usize][..padding as usize])?;
+        }
         Ok(())
     }
 
@@ -755,10 +771,20 @@ impl Pak {
             index_writer.write_u32::<LE>(record_count)?;
             index_writer.write_u64::<LE>(path_hash_seed)?;
 
+            let wuwa = engine == crate::Engine::WutheringWaves;
+            let mut entries: Vec<_> = self
+                .index
+                .entries
+                .iter()
+                .map(|(path, entry)| (path.as_str(), entry))
+                .collect();
+            if wuwa {
+                entries.sort_by_key(|(_, entry)| entry.offset);
+            }
             let (encoded_entries, offsets) = {
                 let mut offsets = Vec::with_capacity(self.index.entries.len());
                 let mut encoded_entries = io::Cursor::new(vec![]);
-                for entry in self.index.entries.values() {
+                for (_, entry) in &entries {
                     offsets.push(encoded_entries.get_ref().len() as u32);
                     entry.write_encoded(&mut encoded_entries, self.version, engine)?;
                 }
@@ -804,12 +830,7 @@ impl Pak {
 
             let mut phi_buf = vec![];
             let mut phi_writer = io::Cursor::new(&mut phi_buf);
-            generate_path_hash_index(
-                &mut phi_writer,
-                path_hash_seed,
-                &self.index.entries,
-                &offsets,
-            )?;
+            generate_path_hash_index(&mut phi_writer, path_hash_seed, &entries, &offsets)?;
 
             let phi_hash = prepare_index(engine, &mut phi_buf, key, encrypting)?;
 
@@ -817,7 +838,7 @@ impl Pak {
 
             let mut fdi_buf = vec![];
             let mut fdi_writer = io::Cursor::new(&mut fdi_buf);
-            generate_full_directory_index(&mut fdi_writer, &self.index.entries, &offsets)?;
+            generate_full_directory_index(&mut fdi_writer, &entries, &offsets, wuwa)?;
 
             let fdi_hash = prepare_index(engine, &mut fdi_buf, key, encrypting)?;
 
@@ -877,11 +898,11 @@ pub(crate) fn hash(data: &[u8]) -> Hash {
 fn generate_path_hash_index<W: Write>(
     writer: &mut W,
     path_hash_seed: u64,
-    entries: &BTreeMap<String, super::entry::Entry>,
-    offsets: &Vec<u32>,
+    entries: &[(&str, &Entry)],
+    offsets: &[u32],
 ) -> Result<(), super::Error> {
     writer.write_u32::<LE>(entries.len() as u32)?;
-    for (path, offset) in entries.keys().zip(offsets) {
+    for ((path, _), offset) in entries.iter().zip(offsets) {
         let path_hash = fnv64_path(path, path_hash_seed);
         writer.write_u64::<LE>(path_hash)?;
         writer.write_u32::<LE>(*offset)?;
@@ -927,21 +948,29 @@ fn split_path_child(path: &str) -> Option<(&str, &str)> {
 
 fn generate_full_directory_index<W: Write>(
     writer: &mut W,
-    entries: &BTreeMap<String, super::entry::Entry>,
-    offsets: &Vec<u32>,
+    entries: &[(&str, &Entry)],
+    offsets: &[u32],
+    wuwa: bool,
 ) -> Result<(), super::Error> {
-    let mut fdi: BTreeMap<&str, BTreeMap<&str, u32>> = Default::default();
-    for (path, offset) in entries.keys().zip(offsets) {
-        let mut p = path.as_str();
-        while let Some((parent, _)) = split_path_child(p) {
-            p = parent;
-            fdi.entry(p).or_default();
-        }
-
+    use indexmap::IndexMap;
+    let mut fdi: IndexMap<&str, Vec<(&str, u32)>> = IndexMap::new();
+    for ((path, _), offset) in entries.iter().zip(offsets) {
         let (directory, filename) =
             split_path_child(path).ok_or_else(|| Error::Other("empty entry path".into()))?;
-
-        fdi.entry(directory).or_default().insert(filename, *offset);
+        // Unreal inserts missing ancestors from the nearest parent up to
+        // the root, then the directory itself. Files keep physical order.
+        let mut p = directory;
+        while let Some((parent, _)) = split_path_child(p) {
+            if fdi.contains_key(parent) {
+                break;
+            }
+            fdi.insert(parent, Vec::new());
+            p = parent;
+        }
+        fdi.entry(directory).or_default().push((filename, *offset));
+    }
+    if !wuwa {
+        fdi.sort_unstable_keys();
     }
 
     writer.write_u32::<LE>(fdi.len() as u32)?;

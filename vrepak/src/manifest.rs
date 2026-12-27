@@ -12,6 +12,9 @@ const MANIFEST_FORMAT: u32 = 1;
 pub struct FileMeta {
     /// Path relative to the extraction directory, with / separators.
     pub path: String,
+    /// Original header location, used only to recover order and alignment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_offset: Option<u64>,
     /// compression method name (`Zlib`, `Gzip`, `Zstd`, `LZ4`, `Oodle`) or null
     pub compression: Option<String>,
     /// whether the stored bytes were encrypted
@@ -157,6 +160,7 @@ impl PakManifest {
             let key_source = key_source.flatten();
             manifest.files.push(FileMeta {
                 path: relative,
+                source_offset: info.as_ref().map(|i| i.offset),
                 compression: info
                     .as_ref()
                     .and_then(|i| i.compression)
@@ -224,6 +228,7 @@ mod test {
         );
         m.files.push(FileMeta {
             path: "a/b.uasset".to_string(),
+            source_offset: Some(2048),
             compression: Some("Zlib".to_string()),
             encrypted: true,
             key: Some(

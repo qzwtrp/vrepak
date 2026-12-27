@@ -173,6 +173,11 @@ pub fn pack(
         .flat_map(|m| &m.files)
         .map(|f| (f.path.as_str(), f))
         .collect();
+    let source_offset = |path: &str| files.get(path).and_then(|f| f.source_offset);
+    if engine == Engine::WutheringWaves {
+        // Stable sort keeps new entries and legacy manifests alphabetical.
+        paths.sort_by_key(|path| source_offset(path).unwrap_or(u64::MAX));
+    }
     let mut settings = Vec::with_capacity(paths.len());
     let mut data_key = None;
     for path in &paths {
@@ -281,6 +286,7 @@ pub fn pack(
             let name = path
                 .strip_prefix(subdir)
                 .ok_or_else(|| invalid("invalid mount prefix"))?;
+            pak.align_to_source(source_offset(path))?;
             pak.write_entry_with_key(name.to_owned(), entry, key, custom)?;
             progress(path);
         }
@@ -511,6 +517,56 @@ mod tests {
             .unwrap();
         assert_eq!(pak.encryption_guid(), Some(42));
         assert_eq!(pak.get("test", &mut f).unwrap(), b"data");
+    }
+
+    #[test]
+    fn wuwa_manifest_keeps_physical_order_and_sector_boundaries() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("src");
+        let original = d.path().join("original.pak");
+        let output = d.path().join("out.pak");
+        let engine = Engine::WutheringWaves;
+        let builder = || PakBuilder::new().engine(engine);
+        let mut writer = builder().writer(
+            io::Cursor::new(vec![]),
+            Version::V12,
+            "../../../".into(),
+            Some(12),
+        );
+        writer.write_file("z/a/test", false, b"first").unwrap();
+        writer.write_file("z/a/next", false, b"second").unwrap();
+        writer.align_to_source(Some(2048)).unwrap();
+        writer.write_file("a", false, b"last").unwrap();
+        let mut bytes = writer.write_index().unwrap();
+        fs::write(&original, bytes.get_ref()).unwrap();
+        let pak = builder().reader(&mut bytes).unwrap();
+        assert_eq!(pak.entry_info("a").unwrap().offset, 2048);
+        assert_eq!(pak.entry_info("z/a/next").unwrap().offset, 58);
+        unpack(
+            &original,
+            &src,
+            &pak,
+            UnpackOptions {
+                prefix: Path::new("../../../"),
+                engine,
+                force: false,
+                saved_key: None,
+            },
+            |_| true,
+            |_| {},
+        )
+        .unwrap();
+        pack(&src, &output, None, PackOptions::default(), |_| {}).unwrap();
+        assert_eq!(&fs::read(&output).unwrap(), bytes.get_ref());
+
+        fs::write(src.join("z/a/test"), vec![1; 3000]).unwrap();
+        fs::write(src.join("added"), b"new").unwrap();
+        pack(&src, &output, None, PackOptions::default(), |_| {}).unwrap();
+        let mut f = File::open(output).unwrap();
+        let pak = builder().reader(&mut f).unwrap();
+        assert_eq!(pak.entry_info("a").unwrap().offset, 4096);
+        assert!(pak.entry_info("added").unwrap().offset > 4096);
+        assert_eq!(pak.get("z/a/test", &mut f).unwrap(), vec![1; 3000]);
     }
 
     #[test]

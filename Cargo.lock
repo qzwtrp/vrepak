@@ -4289,6 +4289,7 @@ dependencies = [
  "byteorder",
  "flate2",
  "hex",
+ "indexmap",
  "lz4_flex",
  "oodle_loader",
  "paste",
