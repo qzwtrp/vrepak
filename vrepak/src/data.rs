@@ -120,45 +120,68 @@ impl<D: AsRef<[u8]>> PartialEntry<D> {
             custom_data: 0,
         })
     }
-    pub(crate) fn write_data<S: Write>(&self, stream: &mut S, crypt: Option<WriteCrypt>) -> Result<()> {
-        let mut chunks: Vec<Vec<u8>> = match &self.data {
-            PartialEntryData::Slice(data) => vec![data.as_ref().to_vec()],
-            PartialEntryData::Blocks(blocks) => {
-                blocks.iter().map(|b| b.data.clone()).collect()
-            }
-        };
-        if crypt.is_some() {
-            // Stored size must stay a multiple of the AES block size so the
-            // reader's aligned reads consume exactly what we wrote.
-            for chunk in &mut chunks {
-                pad16(chunk);
-            }
-            #[cfg(feature = "encryption")]
-            if let Some(c) = crypt {
-                if let crate::Key::Some(key) = c.key {
-                    use aes::cipher::BlockEncrypt;
-                    // WuWa-style partial encryption covers a prefix of the
-                    // concatenated stored bytes; the rest stays plaintext.
-                    let mut remaining = c.partial_limit;
-                    for chunk in &mut chunks {
-                        let n = match remaining {
-                            Some(r) => ((chunk.len() as u64).min(r) & !15) as usize,
-                            None => chunk.len(),
-                        };
-                        for block in chunk[..n].chunks_mut(16) {
-                            key.encrypt_block(aes::Block::from_mut_slice(block));
-                        }
-                        if let Some(r) = remaining.as_mut() {
-                            *r = r.saturating_sub(n as u64);
-                        }
+    pub(crate) fn write<W: Write + std::io::Seek>(
+        mut self, writer: &mut W, version: Version, slots: &mut Vec<Option<Compression>>,
+        crypt: Option<WriteCrypt>, custom_data: u8,
+    ) -> Result<Entry> {
+        let mut entry = self.build_entry(version, slots, writer.stream_position()?)?;
+        entry.custom_data = custom_data;
+        if version >= Version::V10 && entry.blocks.as_ref().is_some_and(|b| b.len() > u16::MAX as usize) {
+            return Err(Error::Other("too many compression blocks for encoded entry".into()));
+        }
+        if version < Version::V3 && (crypt.is_some() || entry.compression_slot.is_some()) {
+            return Err(Error::Other("compression and encryption require V3 or newer".into()));
+        }
+        // The index keeps the logical block lengths. The next block starts
+        // after padding, and the stored size includes all compressed padding.
+        let mut encrypted_slice: Option<Vec<u8>> = None;
+        #[cfg(feature = "encryption")]
+        if let Some(c) = crypt {
+            use aes::cipher::BlockEncrypt;
+            use sha1::{Digest, Sha1};
+            let crate::Key::Some(key) = c.key else { return Err(Error::Encrypted) };
+            let mut remaining = c.partial_limit.unwrap_or(u64::MAX);
+            let mut encode = |bytes: &mut Vec<u8>| {
+                pad16(bytes);
+                let count = remaining.min(bytes.len() as u64) as usize;
+                for block in bytes[..count].chunks_exact_mut(16) {
+                    key.encrypt_block(aes::Block::from_mut_slice(block));
+                }
+                remaining -= count as u64;
+            };
+            let mut digest = Sha1::new();
+            match &mut self.data {
+                PartialEntryData::Slice(input) => {
+                    let mut bytes = input.as_ref().to_vec();
+                    encode(&mut bytes);
+                    digest.update(&bytes[..self.uncompressed_size as usize]);
+                    encrypted_slice = Some(bytes);
+                }
+                PartialEntryData::Blocks(chunks) => {
+                    let blocks = entry.blocks.as_mut().ok_or_else(|| Error::Other("missing compression blocks".into()))?;
+                    let base = blocks[0].start;
+                    let mut pos = base;
+                    for (block, chunk) in blocks.iter_mut().zip(chunks) {
+                        block.start = pos;
+                        block.end = pos + chunk.data.len() as u64;
+                        encode(&mut chunk.data);
+                        digest.update(&chunk.data);
+                        pos += chunk.data.len() as u64;
                     }
+                    entry.compressed = pos - base;
                 }
             }
+            entry.hash = Some(Hash(digest.finalize().into()));
+            entry.flags |= 1;
         }
-        for chunk in &chunks {
-            stream.write_all(chunk)?;
+        entry.write(writer, version, crate::entry::EntryLocation::Data)?;
+        match &self.data {
+            PartialEntryData::Slice(data) => writer.write_all(encrypted_slice.as_deref().unwrap_or(data.as_ref()))?,
+            PartialEntryData::Blocks(blocks) => {
+                for block in blocks { writer.write_all(&block.data)?; }
+            }
         }
-        Ok(())
+        Ok(entry)
     }
 }
 
@@ -169,7 +192,6 @@ pub(crate) fn build_partial_entry<D>(
 where
     D: AsRef<[u8]>,
 {
-    // TODO hash needs to be post-compression/encryption
     use sha1::{Digest, Sha1};
     let mut hasher = Sha1::new();
 
@@ -186,7 +208,7 @@ where
     let (data, compressed_size) = match compression {
         #[cfg(not(feature = "compression"))]
         Some(_) => {
-            unreachable!("should not be able to reach this point without compression feature")
+            return Err(Error::Compression)
         }
         #[cfg(feature = "compression")]
         Some(compression) => {
@@ -248,7 +270,7 @@ fn compress(compression: Compression, data: &[u8]) -> Result<Vec<u8>> {
             return Err(super::Error::Oodle);
             #[cfg(feature = "oodle")]
             {
-                oodle_loader::oodle().unwrap().compress(
+                oodle_loader::oodle()?.compress(
                     data.as_ref(),
                     oodle_loader::Compressor::Mermaid,
                     oodle_loader::CompressionLevel::Normal,

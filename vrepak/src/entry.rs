@@ -171,15 +171,7 @@ impl Entry {
         crypt: Option<WriteCrypt>,
     ) -> Result<Self, Error> {
         let partial_entry = build_partial_entry(allowed_compression, data)?;
-        let stream_position = writer.stream_position()?;
-        let mut entry = partial_entry.build_entry(version, compression_slots, stream_position)?;
-        if let Some(crypt) = crypt {
-            entry.flags |= 1;
-            entry.custom_data = crypt.custom_data;
-        }
-        entry.write(writer, version, crate::entry::EntryLocation::Data)?;
-        partial_entry.write_data(writer, crypt)?;
-        Ok(entry)
+        partial_entry.write(writer, version, compression_slots, crypt, crypt.map_or(0, |c| c.custom_data))
     }
 
     pub fn read<R: io::Read>(
@@ -308,10 +300,8 @@ impl Entry {
             _ => var_int(29)?,
         };
 
-        // The extra CustomData byte grows the on-disk record by one.
-        let offset_base =
-            Entry::get_serialized_size(version, compression, compression_block_count)
-                + if wuwa { 1 } else { 0 };
+        // WuWa CustomData belongs only to the encoded index, not the data header.
+        let offset_base = Entry::get_serialized_size(version, compression, compression_block_count);
 
         let blocks = if compression_block_count == 1 && !encrypted {
             Some(vec![Block {

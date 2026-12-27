@@ -223,22 +223,23 @@ fn decrypt(key: &super::Key, bytes: &mut [u8]) -> Result<(), super::Error> {
     }
 }
 
-#[cfg(feature = "encryption")]
-fn encrypt_store(buf: &mut Vec<u8>, key: &super::Key) -> Result<(), super::Error> {
-    use aes::cipher::BlockEncrypt;
-    // stored length must stay an AES-block multiple: the reader consumes
-    // exactly `align(size)` bytes.
-    while buf.len() % 16 != 0 {
-        buf.push(0);
+fn prepare_index(buf: &mut Vec<u8>, key: &super::Key, encrypted: bool) -> Result<Hash, Error> {
+    if !encrypted { return Ok(hash(buf)); }
+    #[cfg(not(feature = "encryption"))]
+    { let _ = key; Err(Error::Encryption) }
+    #[cfg(feature = "encryption")]
+    {
+        use aes::cipher::BlockEncrypt;
+        let super::Key::Some(key) = key else { return Err(Error::Encrypted) };
+        crate::entry::pad16(buf);
+        let digest = hash(buf);
+        for block in buf.chunks_exact_mut(16) {
+            key.encrypt_block(aes::Block::from_mut_slice(block));
+        }
+        Ok(digest)
     }
-    let super::Key::Some(key) = key else {
-        return Err(super::Error::Encrypted);
-    };
-    for block in buf.chunks_mut(16) {
-        key.encrypt_block(aes::Block::from_mut_slice(block))
-    }
-    Ok(())
 }
+
 impl PakReader {
     fn new_any_inner<R: Read + Seek>(
         reader: &mut R,
@@ -400,18 +401,7 @@ impl<W: Write + Seek> PakWriter<W> {
         let mut pak = Pak::new(version, mount_point, path_hash_seed);
         // a fresh pack encrypts its index iff a key was provided, unless
         // overridden explicitly (rewrite flows preserve the source instead)
-        #[cfg(feature = "encryption")]
-        {
-            pak.encrypted_index = encrypt_index.unwrap_or(matches!(key, super::Key::Some(_)));
-        }
-        #[cfg(not(feature = "encryption"))]
-        {
-            let _ = encrypt_index;
-        }
-        #[cfg(not(feature = "encryption"))]
-        {
-            let _ = encrypt_index;
-        }
+        pak.encrypted_index = encrypt_index.unwrap_or(!matches!(key, super::Key::None));
         pak.encryption_guid = encryption_guid;
         PakWriter {
             pak,
@@ -507,28 +497,9 @@ impl<W: Write + Seek> PakWriter<W> {
         path: String,
         partial_entry: PartialEntry<D>,
     ) -> Result<(), Error> {
-        let stream_position = self.writer.stream_position()?;
-
-        let mut entry = partial_entry.build_entry(
-            self.pak.version,
-            &mut self.pak.compression,
-            stream_position,
-        )?;
         let crypt = Self::crypt(&self.key, self.engine, self.wuwa_custom_data)?;
-        if let Some(c) = crypt {
-            entry.flags |= 1;
-            entry.custom_data = c.custom_data;
-        }
-
-        entry.write(
-            &mut self.writer,
-            self.pak.version,
-            crate::entry::EntryLocation::Data,
-        )?;
-
+        let entry = partial_entry.write(&mut self.writer, self.pak.version, &mut self.pak.compression, crypt, self.wuwa_custom_data)?;
         self.pak.index.add_entry(path, entry);
-        partial_entry.write_data(&mut self.writer, crypt)?;
-
         Ok(())
     }
 
@@ -542,12 +513,6 @@ impl<W: Write + Seek> PakWriter<W> {
         key_bytes: Option<[u8; 32]>,
         custom_data: u8,
     ) -> Result<(), Error> {
-        let stream_position = self.writer.stream_position()?;
-        let mut entry = partial_entry.build_entry(
-            self.pak.version,
-            &mut self.pak.compression,
-            stream_position,
-        )?;
         #[cfg(feature = "encryption")]
         let owned_key: super::Key = match key_bytes {
             Some(bytes) => {
@@ -566,18 +531,8 @@ impl<W: Write + Seek> PakWriter<W> {
             super::Key::None
         };
         let crypt = Self::crypt(&owned_key, self.engine, custom_data)?;
-        #[cfg(feature = "encryption")]
-        if matches!(owned_key, super::Key::Some(_)) {
-            entry.flags |= 1;
-        }
-        entry.custom_data = custom_data;
-        entry.write(
-            &mut self.writer,
-            self.pak.version,
-            crate::entry::EntryLocation::Data,
-        )?;
+        let entry = partial_entry.write(&mut self.writer, self.pak.version, &mut self.pak.compression, crypt, custom_data)?;
         self.pak.index.add_entry(path, entry);
-        partial_entry.write_data(&mut self.writer, crypt)?;
         Ok(())
     }
     pub fn write_index(mut self) -> Result<W, super::Error> {
@@ -790,6 +745,9 @@ impl Pak {
         // Preserve the source pak's index-encryption state on rewrite; fresh
         // packs opt in via the builder key.
         let encrypting = self.encrypted_index;
+        if encrypting && self.version < Version::V4 {
+            return Err(Error::Other("index encryption requires V4 or newer".into()));
+        }
         let index_offset = writer.stream_position()?;
 
         let mut index_buf = vec![];
@@ -845,21 +803,9 @@ impl Pak {
             //     - Flags (u32)
             //     - Offset (u32)
             //     - Size (u32)
-            let bytes_before_phi = {
-                let mut size = 0;
-                size += 4; // mount point len
-                size += self.mount_point.len() as u64 + 1; // mount point string w/ NUL byte
-                size += 8; // path hash seed
-                size += 4; // record count
-                size += 4; // has path hash index (since we're generating, always true)
-                size += 8 + 8 + 20; // path hash index offset, size and hash
-                size += 4; // has full directory index (since we're generating, always true)
-                size += 8 + 8 + 20; // full directory index offset, size and hash
-                size += 4; // encoded entry size
-                size += encoded_entries.len() as u64;
-                size += 4; // unused file count
-                size
-            };
+            // Use the serialized FString size (ASCII or UTF-16 including NUL).
+            let bytes_before_phi = index_writer.position() + 2 * (4 + 8 + 8 + 20)
+                + 4 + encoded_entries.len() as u64 + 4;
 
             let path_hash_index_offset = index_offset
                 + if encrypting {
@@ -879,10 +825,7 @@ impl Pak {
                 &offsets,
             )?;
 
-            #[cfg(feature = "encryption")]
-            if encrypting {
-                encrypt_store(&mut phi_buf, key)?;
-            }
+            let phi_hash = prepare_index(&mut phi_buf, key, encrypting)?;
 
             let full_directory_index_offset = path_hash_index_offset + phi_buf.len() as u64;
 
@@ -890,23 +833,17 @@ impl Pak {
             let mut fdi_writer = io::Cursor::new(&mut fdi_buf);
             generate_full_directory_index(&mut fdi_writer, &self.index.entries, &offsets)?;
 
-            #[cfg(feature = "encryption")]
-            if encrypting {
-                // encrypted secondary indexes are stored ciphertext (like the
-                // main index); encrypt here so all offsets/sizes/hashes below
-                // cover the padded stored bytes.
-                encrypt_store(&mut fdi_buf, key)?;
-            }
+            let fdi_hash = prepare_index(&mut fdi_buf, key, encrypting)?;
 
             index_writer.write_u32::<LE>(1)?; // we have path hash index
             index_writer.write_u64::<LE>(path_hash_index_offset)?;
             index_writer.write_u64::<LE>(phi_buf.len() as u64)?; // path hash index size
-            index_writer.write_all(&hash(&phi_buf).0)?;
+            index_writer.write_all(&phi_hash.0)?;
 
             index_writer.write_u32::<LE>(1)?; // we have full directory index
             index_writer.write_u64::<LE>(full_directory_index_offset)?;
             index_writer.write_u64::<LE>(fdi_buf.len() as u64)?; // path hash index size
-            index_writer.write_all(&hash(&fdi_buf).0)?;
+            index_writer.write_all(&fdi_hash.0)?;
 
             index_writer.write_u32::<LE>(encoded_entries.len() as u32)?;
             index_writer.write_all(&encoded_entries)?;
@@ -916,12 +853,7 @@ impl Pak {
             Some((phi_buf, fdi_buf))
         };
 
-        #[cfg(feature = "encryption")]
-        if encrypting {
-            encrypt_store(&mut index_buf, key)?;
-        }
-
-        let index_hash = hash(&index_buf);
+        let index_hash = prepare_index(&mut index_buf, key, encrypting)?;
 
         writer.write_all(&index_buf)?;
 
@@ -1065,6 +997,38 @@ mod test {
         assert_eq!(split_path_child("a//"), Some(("a/", "")));
         assert_eq!(split_path_child("/"), None);
         assert_eq!(split_path_child(""), None);
+    }
+
+    #[cfg(feature = "encryption")]
+    mod encryption_tests {
+    use super::*;
+    #[cfg(feature = "compression")]
+    #[test]
+    fn compressed_layout() {
+        for engine in [crate::Engine::Stock, crate::Engine::WutheringWaves] {
+            for size in [5000, 126976, 126977, 300000] {
+                let data: Vec<u8> = (0..size).map(|x| (x % 251) as u8).collect();
+                for version in [Version::V8B, Version::V11] {
+                    if version == Version::V8B && engine != crate::Engine::Stock {continue}
+                    for method in [Compression::Zlib, Compression::Gzip, Compression::LZ4, Compression::Zstd] {
+                        for encrypted in [true, false] {
+                            let builder = || {
+                                let builder = PakBuilder::new().engine(engine).compression([method]);
+                                if encrypted {builder.key(test_key())} else {builder}
+                            };
+                            let mut w = builder().writer(io::Cursor::new(vec![]), version, "../../../Тест/".into(), Some(1));
+                            w.write_file("file", true, &data).unwrap();
+                            let mut archive = w.write_index().unwrap();
+                            let pak = builder().reader(&mut archive).unwrap();
+                            let e = &pak.pak.index.entries["file"];
+                            let blocks = e.blocks.as_ref().unwrap();
+                            assert_eq!(blocks[0].start, 57 + 16 * blocks.len() as u64);
+                            assert_eq!(pak.get("file", &mut archive).unwrap(), data);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn test_key() -> aes::Aes256 {
@@ -1345,4 +1309,6 @@ mod test {
             assert_ne!(data, files[0].1);
         }
     }
+}
+
 }
